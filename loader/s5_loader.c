@@ -84,8 +84,27 @@ static uint32_t ldr_crc32(const uint8_t *buf, uint32_t len) {
     return ~crc;
 }
 
+static void ldr_copy_fast(uint8_t *dst, const uint8_t *src, uint32_t n) {
+    if ((((uintptr_t)dst | (uintptr_t)src) & 3u) == 0u) {
+        uint32_t *d32 = (uint32_t *)(void *)dst;
+        const uint32_t *s32 = (const uint32_t *)(const void *)src;
+        uint32_t nw = n >> 2;
+        for (uint32_t i = 0u; i < nw; ++i) d32[i] = s32[i];
+        for (uint32_t i = nw << 2; i < n; ++i) dst[i] = src[i];
+    } else {
+        for (uint32_t i = 0u; i < n; ++i) dst[i] = src[i];
+    }
+}
+
 static volatile S5ModTable *ldr_get_table(void) {
     volatile S5ModTable *tbl = (volatile S5ModTable *)(uintptr_t)S5_MOD_TABLE_ADDR;
+    if (tbl->magic == S5_MOD_TBL_MAGIC) {
+        __asm__ volatile("dmb sy" ::: "memory");
+        return tbl;
+    }
+    volatile uint32_t *lock = (volatile uint32_t *)(uintptr_t)S5_LOADER_LOCK_ADDR;
+    /* A preempted initializer must be allowed to run. Retry on the next event. */
+    if (__sync_lock_test_and_set(lock, 1u) != 0u) return 0;
     if (tbl->magic != S5_MOD_TBL_MAGIC) {
         volatile S5LoaderTelem *telem = (volatile S5LoaderTelem *)(uintptr_t)S5_LOADER_TELEM_ADDR;
         volatile S5BaseIdentity *live_id = (volatile S5BaseIdentity *)(uintptr_t)S5_BASE_ID_LIVE_ADDR;
@@ -120,6 +139,7 @@ static volatile S5ModTable *ldr_get_table(void) {
         tbl->magic = S5_MOD_TBL_MAGIC;
         ldr_dcache_range(S5_MOD_TABLE_ADDR, 0xD0u, 0);
     }
+    __sync_lock_release(lock);
     return tbl;
 }
 
@@ -201,11 +221,9 @@ static int ldr_try_load_mod(volatile S5ModTable *tbl) {
             /* Safe proven v1.1.1-beta path: always DMA into dedicated 2 KiB bounce buffer S5_LOADER_IO_BUF_ADDR */
             uint32_t chunk = (rem > 2048u) ? 2048u : rem;
             uint32_t n = ldr_fs_read_dma(fd, io, chunk);
-            if (n == 0u)
+            if (n == 0u || n > chunk)
                 break;
-            if (n > chunk) n = chunk;
-            for (uint32_t i = 0; i < n; ++i)
-                dst[off + i] = io[i];
+            ldr_copy_fast(dst + off, io, n);
             off += n;
             rem -= n;
         }
@@ -321,6 +339,7 @@ static uint32_t ldr_ready_drives(void) {
  * Always forward the original source/payload to the native raw-state handler. */
 void ldr_raw_input_hook(uint32_t source, const uint32_t *state) {
     volatile S5ModTable *tbl = ldr_get_table();
+    if (!tbl) { ((orig_raw_fn)(uintptr_t)FN_RAW_INPUT)(source, state); return; }
     ldr_get_telem()->raw_input_hits++;
     if (!tbl->loaded && !tbl->safe_mode && state &&
         ((state[1] & 0x2FFFu) || (state[9] & 0x3FFFFu))) {
@@ -342,6 +361,7 @@ void ldr_raw_input_hook(uint32_t source, const uint32_t *state) {
  * Real-hardware physical key presses traverse this path reliably even when 0x064759BE skips. */
 uint32_t ldr_phys_key_hook(void) {
     volatile S5ModTable *tbl = ldr_get_table();
+    if (!tbl) return ((orig_phys_gate_fn)(uintptr_t)FN_PHYS_KEY_GATE)();
     ldr_get_telem()->phys_key_hits++;
     if (!tbl->loaded && !tbl->safe_mode) {
         volatile uint32_t *last = (volatile uint32_t *)(uintptr_t)S5_LOADER_READY_MASK_ADDR;
@@ -359,6 +379,7 @@ uint32_t ldr_phys_key_hook(void) {
 /* Software-key message 0x11F002 only; physical input uses 0x11F001 / 0x06642F5C. */
 void ldr_key_hook(uint32_t *ev) {
     volatile S5ModTable *tbl = ldr_get_table();
+    if (!tbl) { ((orig_key_fn)(uintptr_t)FN_KEY_DISPATCH)(ev); return; }
     ldr_get_telem()->key_hits++;
     if (!tbl->probed && !tbl->safe_mode && ev && ev[1] == 1u)
         ldr_try_load_mod(tbl);
@@ -374,6 +395,7 @@ void ldr_key_hook(uint32_t *ev) {
  * the physical/software-key hooks retain their task-context loading paths. */
 int ldr_ui_event_handler(uint32_t event, uint32_t param, uint32_t extra) {
     volatile S5ModTable *tbl = ldr_get_table();
+    if (!tbl) return 0;
     if (tbl->loaded && tbl->abi_version == S5_MOD_ABI_VERSION && tbl->on_ui_event)
         return tbl->on_ui_event(event, param, extra);
     return 0;
@@ -401,6 +423,7 @@ __attribute__((naked)) void ldr_ui_event_trampoline(void) {
  * Keep Pixel Refresh (0x01B5 @ 0x068596AE) 100% factory stock. */
 int ldr_setup_menu_handler(void) {
     volatile S5ModTable *tbl = ldr_get_table();
+    if (!tbl) return 0;
     ldr_get_telem()->setup_hits++;
     if (!tbl->loaded && !tbl->safe_mode)
         ldr_try_load_mod(tbl);
@@ -428,6 +451,7 @@ __attribute__((naked)) void ldr_setup_menu_trampoline(void) {
 /* Hook 3: Native Fn -> LUT Select @ 0x0686A074 */
 int ldr_fn_lut_handler(void) {
     volatile S5ModTable *tbl = ldr_get_table();
+    if (!tbl) return 0;
     ldr_get_telem()->fn_lut_hits++;
     if (!tbl->loaded && !tbl->safe_mode)
         ldr_try_load_mod(tbl);
@@ -463,6 +487,7 @@ int ldr_lv_style_gate(uint32_t style) {
 /* Hook 5: Inline eglSwapBuffers @ 0x064C3CDA (auto-loads S5_MOD.BIN + S5_CC.CFG once SD is mounted!) */
 void ldr_egl_swap_overlay(uint32_t dpy, uint32_t surf) {
     volatile S5ModTable *tbl = ldr_get_table();
+    if (!tbl) return;
     volatile S5LoaderTelem *telem = ldr_get_telem();
     uint32_t hits = ++telem->egl_swap_hits;
     if (!tbl->loaded && !tbl->safe_mode && hits >= 45u && (hits & 31u) == 0u) {

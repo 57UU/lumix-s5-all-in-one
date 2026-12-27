@@ -362,12 +362,40 @@ static void mon_imu_poll(void) {
     }
 }
 
+/* Scan once per export, never truncate an existing log after a reboot. */
+static int mon_log_entry(const void *entry, void *ctx) {
+    const char *name = ((const S5DirEntry *)entry)->name;
+    static const char pattern[] = "GYRO_0000.GCSV";
+    uint32_t seq = 0;
+    for (unsigned i = 0; i < sizeof(pattern); ++i) {
+        char c = name[i];
+        if (i >= 5 && i < 9) {
+            if (c < '0' || c > '9') return 1;
+            seq = seq * 10u + (uint32_t)(c - '0');
+        } else {
+            if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+            if (c != pattern[i]) return 1;
+        }
+    }
+    ((uint8_t *)ctx)[seq >> 3] |= (uint8_t)(1u << (seq & 7u));
+    return 1;
+}
+
 static void mon_gyro_flush_gcsv(const S5CoreApi *api) {
     if (!api || !api->fs_write_file || g_gyro_ring_pos == 0u) return;
     static const char *const k_orient[8] = {
         "XYZ", "XZy", "YxZ", "yXZ", "zXY", "ZXY", "Zxy", "zyX"
     };
-    static char gcsv_buf[4096];
+    static uint8_t taken[1250];
+    for (unsigned i = 0; i < sizeof(taken); ++i) taken[i] = 0;
+    if (!api->fs_dir_list || api->fs_dir_list("A:\\S5_MODS", mon_log_entry, taken) < 0) return;
+    uint32_t seq = g_gyro_seq;
+    while (taken[seq >> 3] & (1u << (seq & 7u))) {
+        seq = (seq + 1u) % 10000u;
+        if (seq == g_gyro_seq) return;
+    }
+    /* 10 timestamp digits + 6 signed int16 fields + commas and LF. */
+    static char gcsv_buf[256u + MON_GYRO_RING_CAP * 54u];
     uint32_t p = 0u, cap = sizeof(gcsv_buf);
     p = mon_append_str(gcsv_buf, p, cap, "GYROFLOW IMU LOG\nversion,1.3\nid,Lumix_DC-S5\norientation,");
     p = mon_append_str(gcsv_buf, p, cap, k_orient[g_gyro_orient & 7u]);
@@ -392,15 +420,14 @@ static void mon_gyro_flush_gcsv(const S5CoreApi *api) {
         if (p + 1u < cap) gcsv_buf[p++] = '\n';
     }
     char path[32] = "A:\\S5_MODS\\GYRO_0000.GCSV";
-    uint32_t seq = g_gyro_seq % 10000u;
     path[16] = (char)('0' + (seq / 1000u) % 10u);
     path[17] = (char)('0' + (seq / 100u) % 10u);
     path[18] = (char)('0' + (seq / 10u) % 10u);
     path[19] = (char)('0' + seq % 10u);
     if (api->fs_write_file(path, (const uint8_t *)gcsv_buf, p)) {
-        g_gyro_seq++;
+        g_gyro_seq = (seq + 1u) % 10000u;
+        g_gyro_ring_pos = 0u;
     }
-    g_gyro_ring_pos = 0u;
 }
 
 /* ---- 3. WFM / VSC ---- */

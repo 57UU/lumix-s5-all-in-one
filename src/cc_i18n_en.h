@@ -108,7 +108,7 @@ static const char *const k_cdnn_en[11]    = {
 };
 static const char *const k_box_osd_en[2]  = { "Auto", "Hidden" };
 static const char *const k_af_trk_en[3]   = { "Stock", "Multi Tap", "Track" };
-static const char *const k_es_bst_en[3]   = { "Off", "Balanced", "Max" };
+static const char *const k_es_bst_en[5]   = { "Off", "Bal 14b", "Max 14b", "E12b Fast", "Mech+E12b" };
 static const char *const k_afc_bst_en[3]  = { "Off", "Balanced", "Max" };
 static const char *const k_es_sfx_en[2]   = { "Silent", "Click" };
 static const char *const k_f120_en[3]     = { "Off", "Flash", "Always" };

@@ -5,11 +5,11 @@
 #define S5_VER_MAGIC       0x52563553u  /* "S5VR" */
 #define S5_VER_MAJOR       1u
 #define S5_VER_MINOR       2u
-#define S5_VER_PATCH       0u
-#define S5_VER_STR         "1.2.0"
-#define S5_BASE_FP16       0x0F49u
-#define S5_CORE_FP16       0x2714u
-#define S5_BASE_FINGERPRINT 0x01020F49u
-#define S5_CORE_FINGERPRINT 0x01022714u
+#define S5_VER_PATCH       1u
+#define S5_VER_STR         "1.2.1"
+#define S5_BASE_FP16       0x4E83u
+#define S5_CORE_FP16       0x769Bu
+#define S5_BASE_FINGERPRINT 0x01024E83u
+#define S5_CORE_FINGERPRINT 0x0102769Bu
 
 #endif /* S5_VER_GENERATED_H */

@@ -7,7 +7,7 @@
 
 /* Pure-integer, zero-VFP/NEON Adobe .cube 3D LUT parser & Dual-33^3 Chained Engine.
  * Supports:
- *  - LUT_3D_SIZE = 17, 33, 65 (and general N in [2..65] via nearest-grid map)
+ *  - LUT_3D_SIZE = 9, 17, 33, 65
  *  - Comments ('#'), TITLE, DOMAIN_MIN/MAX, LUT_3D_INPUT_RANGE, signed decimals,
  *    leading-dot decimals (.5), and scientific notation (e.g. 1.2e-4 / 5E-2)
  *  - Streaming chunk-by-chunk parsing (zero large text buffer needed: parses even
@@ -80,6 +80,7 @@ static int s5c_parse_q15(const char **pp, const char *end, int32_t *out_q15) {
         int eneg = 0;
         if (p < end && *p == '-') { eneg = 1; p++; }
         else if (p < end && *p == '+') { p++; }
+        if (p == end || *p < '0' || *p > '9') return 0;
         while (p < end && *p >= '0' && *p <= '9') {
             if (exp10 < 20) exp10 = exp10 * 10 + (int)(*p - '0');
             p++;
@@ -87,6 +88,7 @@ static int s5c_parse_q15(const char **pp, const char *end, int32_t *out_q15) {
         if (eneg) exp10 = -exp10;
     }
 
+    if (p < end && *p != ' ' && *p != '\t' && *p != '#') return 0;
     uint32_t val = ipart * 32768u + (fnum * 32768u + (fden >> 1)) / fden;
     if (exp10 > 0) {
         while (exp10 > 0 && val < 0x10000000u) { val *= 10u; exp10--; }
@@ -126,7 +128,7 @@ typedef struct {
     uint32_t ri, gi, bi;
     uint32_t step9, step17, step33;
     uint8_t  direct9, direct17, direct33;
-    uint8_t  saw_cr;
+    uint8_t  saw_cr, comment;
     uint8_t *out17;         /* optional 17^3 RGB table (14,739 B) */
     uint8_t *out33;         /* optional 33^3 RGB table (107,811 B) */
     uint16_t *out_beef9;    /* optional 9^3 0xBEEF octant table (S5_LV_BEEF9_WORDS u16) */
@@ -151,6 +153,13 @@ static inline void s5_cube_stream_init(S5CubeStream *st,
     }
 }
 
+static int s5c_triplet(const char *q, const char *end, int32_t values[3]) {
+    for (unsigned i = 0; i < 3; ++i)
+        if (!s5c_parse_q15(&q, end, &values[i])) return 0;
+    while (q < end && (*q == ' ' || *q == '\t')) ++q;
+    return q == end || *q == '#';
+}
+
 static void s5_cube_stream_line(S5CubeStream *st, const char *ls, const char *le) {
     if (st->info.err != S5_CUBE_OK) return;
     while (ls < le && (*ls == ' ' || *ls == '\t')) ls++;
@@ -163,6 +172,10 @@ static void s5_cube_stream_line(S5CubeStream *st, const char *ls, const char *le
         }
         if (s5c_starts_with(ls, le, "LUT_3D_SIZE")) {
             const char *q = ls + 11;
+            if (st->info.size || q == le || (*q != ' ' && *q != '\t')) {
+                st->info.err = S5_CUBE_ERR_HDR;
+                return;
+            }
             while (q < le && (*q == ' ' || *q == '\t')) q++;
             uint32_t sz = 0u;
             while (q < le && *q >= '0' && *q <= '9') {
@@ -174,6 +187,8 @@ static void s5_cube_stream_line(S5CubeStream *st, const char *ls, const char *le
                 sz = sz * 10u + d;
                 q++;
             }
+            while (q < le && (*q == ' ' || *q == '\t')) ++q;
+            if (q < le && *q != '#') { st->info.err = S5_CUBE_ERR_SIZE; return; }
             if (sz != 9u && sz != 17u && sz != 33u && sz != 65u) {
                 st->info.err = S5_CUBE_ERR_SIZE;
                 return;
@@ -190,36 +205,56 @@ static void s5_cube_stream_line(S5CubeStream *st, const char *ls, const char *le
             else if (sz == 65u) { st->direct9 = 1u; st->step9 = 8u; st->direct17 = 1u; st->step17 = 4u; st->direct33 = 1u; st->step33 = 2u; }
             return;
         }
-        if (s5c_starts_with(ls, le, "DOMAIN_MIN")) {
-            const char *q = ls + 10;
-            s5c_parse_q15(&q, le, &st->info.dom_min[0]);
-            s5c_parse_q15(&q, le, &st->info.dom_min[1]);
-            s5c_parse_q15(&q, le, &st->info.dom_min[2]);
+        if (s5c_starts_with(ls, le, "LUT_3D_INPUT_RANGE")) {
+            const char *q = ls + sizeof("LUT_3D_INPUT_RANGE") - 1u;
+            int32_t lo, hi;
+            if (st->info.entries_read || q == le || (*q != ' ' && *q != '\t') ||
+                !s5c_parse_q15(&q, le, &lo) || !s5c_parse_q15(&q, le, &hi) || lo >= hi) {
+                st->info.err = S5_CUBE_ERR_HDR;
+                return;
+            }
+            while (q < le && (*q == ' ' || *q == '\t')) ++q;
+            if (q != le) st->info.err = S5_CUBE_ERR_HDR;
+            for (unsigned i = 0; i < 3; ++i) {
+                st->info.dom_min[i] = lo;
+                st->info.dom_max[i] = hi;
+            }
             return;
         }
-        if (s5c_starts_with(ls, le, "DOMAIN_MAX")) {
-            const char *q = ls + 10;
-            s5c_parse_q15(&q, le, &st->info.dom_max[0]);
-            s5c_parse_q15(&q, le, &st->info.dom_max[1]);
-            s5c_parse_q15(&q, le, &st->info.dom_max[2]);
+        int is_min = s5c_starts_with(ls, le, "DOMAIN_MIN");
+        if (is_min || s5c_starts_with(ls, le, "DOMAIN_MAX")) {
+            if (st->info.entries_read || ls + 10 == le || (ls[10] != ' ' && ls[10] != '\t') ||
+                !s5c_triplet(ls + 10, le, is_min ? st->info.dom_min : st->info.dom_max))
+                st->info.err = S5_CUBE_ERR_HDR;
             return;
         }
+        if (st->info.entries_read || !s5c_starts_with(ls, le, "TITLE"))
+            st->info.err = S5_CUBE_ERR_HDR;
         return;
     }
 
     uint32_t n = st->info.size;
-    if (n == 0u || st->info.entries_read >= st->total) return;
-
-    const char *q = ls;
-    int32_t qr = 0, qg = 0, qb = 0;
-    if (!s5c_parse_q15(&q, le, &qr) ||
-        !s5c_parse_q15(&q, le, &qg) ||
-        !s5c_parse_q15(&q, le, &qb)) {
+    int32_t rgb[3];
+    if (!n || st->info.entries_read >= st->total || !s5c_triplet(ls, le, rgb)) {
+        st->info.err = S5_CUBE_ERR_HDR;
         return;
     }
-    uint8_t r8 = s5c_q15_to_u8(qr);
-    uint8_t g8 = s5c_q15_to_u8(qg);
-    uint8_t b8 = s5c_q15_to_u8(qb);
+    if (!st->info.entries_read) {
+        for (unsigned i = 0; i < 3; ++i) {
+            if (st->info.dom_min[i] >= st->info.dom_max[i]) {
+                st->info.err = S5_CUBE_ERR_HDR;
+                return;
+            }
+        }
+        if (n < 33u && st->out33 && !st->out17) {
+            /* Midpoint interpolation needs a complete 17^3 working lattice. */
+            st->info.err = S5_CUBE_ERR_SIZE;
+            return;
+        }
+    }
+    uint8_t r8 = s5c_q15_to_u8(rgb[0]);
+    uint8_t g8 = s5c_q15_to_u8(rgb[1]);
+    uint8_t b8 = s5c_q15_to_u8(rgb[2]);
 
     uint32_t ri = st->ri, gi = st->gi, bi = st->bi;
     uint32_t nm1 = n - 1u;
@@ -289,6 +324,7 @@ static void s5_cube_stream_feed(S5CubeStream *st, const char *chunk, uint32_t le
     for (uint32_t i = 0u; i < len && st->info.err == S5_CUBE_OK; ++i) {
         char c = chunk[i];
         if (c == '\r' || c == '\n') {
+            st->comment = 0u;
             if (c == '\n' && st->saw_cr) {
                 st->saw_cr = 0u;
                 continue;
@@ -300,7 +336,11 @@ static void s5_cube_stream_feed(S5CubeStream *st, const char *chunk, uint32_t le
             }
         } else {
             st->saw_cr = 0u;
-            if (st->line_len + 1u < S5_CUBE_LINE_MAX) {
+            if (c == '#') st->comment = 1u;
+            if (st->comment) continue;
+            if (!c || st->line_len + 1u >= S5_CUBE_LINE_MAX) {
+                st->info.err = S5_CUBE_ERR_HDR;
+            } else {
                 st->line_buf[st->line_len++] = c;
             }
         }

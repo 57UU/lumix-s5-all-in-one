@@ -22,6 +22,7 @@
 #define MOD_ID_SD_FIX   8u
 #define MOD_ID_MENU_BG  9u
 #define MOD_ID_EXTRAS   10u
+#define MOD_ID_CDU_PIPE 11u
 
 #define MOD_HOOK_MAX_RECORDS 256u
 
@@ -36,17 +37,15 @@ typedef struct {
 
 static ModHookRecord     g_mod_hooks[MOD_HOOK_MAX_RECORDS];
 static uint32_t          g_mod_hook_count = 0u;
-static uint32_t          g_mod_redline_blocked = 0u;
+static volatile uint32_t g_mod_redline_blocked = 0u;
 static volatile uint32_t g_mod_hook_lock = 0u;
 
-static inline void mod_hook_lock(void) {
-    while (__sync_lock_test_and_set(&g_mod_hook_lock, 1u)) {
-        __asm__ volatile("yield" ::: "memory");
-    }
+static inline uint32_t mod_hook_lock(void) {
+    return mod_irq_lock_acquire(&g_mod_hook_lock);
 }
 
-static inline void mod_hook_unlock(void) {
-    __sync_lock_release(&g_mod_hook_lock);
+static inline void mod_hook_unlock(uint32_t irq_flags) {
+    mod_irq_lock_release(&g_mod_hook_lock, irq_flags);
 }
 
 static inline int mod_hook_find_slot(uint32_t low_va, uint8_t len) {
@@ -66,18 +65,18 @@ static inline int mod_hook_find_slot(uint32_t low_va, uint8_t len) {
 static inline int mod_hook_patch_bytes(uint8_t mod_id, uint32_t va, const uint8_t *new_bytes, uint8_t len) {
     if (!new_bytes || len == 0u || len > 8u) return 0;
     if (mod_addr_is_redline(va, len)) {
-        g_mod_redline_blocked++;
+        __sync_fetch_and_add(&g_mod_redline_blocked, 1u);
         return 0;
     }
     uint32_t lo = va & 0x7FFFFFFFu;
-    mod_hook_lock();
+    uint32_t irq_flags = mod_hook_lock();
     int idx = mod_hook_find_slot(lo, len);
     if (idx == -2) {
-        mod_hook_unlock();
+        mod_hook_unlock(irq_flags);
         return 0;
     }
     if (idx >= 0 && g_mod_hooks[idx].mod_id != mod_id) {
-        mod_hook_unlock();
+        mod_hook_unlock(irq_flags);
         return 0; /* Do not steal active patch ownership from another module */
     }
     if (idx < 0) {
@@ -89,7 +88,7 @@ static inline int mod_hook_patch_bytes(uint8_t mod_id, uint32_t va, const uint8_
         }
         if (idx < 0) {
             if (g_mod_hook_count >= MOD_HOOK_MAX_RECORDS) {
-                mod_hook_unlock();
+                mod_hook_unlock(irq_flags);
                 return 0;
             }
             idx = (int)g_mod_hook_count++;
@@ -101,10 +100,10 @@ static inline int mod_hook_patch_bytes(uint8_t mod_id, uint32_t va, const uint8_
         }
     }
     g_mod_hooks[idx].mod_id = mod_id;
+    __asm__ volatile("dmb sy" ::: "memory");
     g_mod_hooks[idx].active = 1u;
 
-    /* Dual-alias coherent write (for non-4B-aligned Thumb-2 BL/B.W, write safely inside brief IRQ mask
-     * so concurrent handlers never observe a torn halfword pair). */
+    /* Dual-alias coherent write (IRQ already masked by mod_hook_lock for tear-free Thumb-2 writes). */
     if (len == 2u) {
         uint16_t v = (uint16_t)new_bytes[0] | ((uint16_t)new_bytes[1] << 8);
         mod_write_u16_dual(lo, v);
@@ -113,18 +112,11 @@ static inline int mod_hook_patch_bytes(uint8_t mod_id, uint32_t va, const uint8_
                      ((uint32_t)new_bytes[1] << 8) |
                      ((uint32_t)new_bytes[2] << 16) |
                      ((uint32_t)new_bytes[3] << 24);
-        if ((lo & 3u) != 0u) {
-            uint32_t cpsr;
-            __asm__ volatile("mrs %0, cpsr\n\tcpsid i" : "=r"(cpsr) :: "memory");
-            mod_write_u32_dual(lo, v);
-            __asm__ volatile("msr cpsr_c, %0" :: "r"(cpsr) : "memory");
-        } else {
-            mod_write_u32_dual(lo, v);
-        }
+        mod_write_u32_dual(lo, v);
     } else {
         mod_write_bytes_dual(lo, new_bytes, len);
     }
-    mod_hook_unlock();
+    mod_hook_unlock(irq_flags);
     return 1;
 }
 
@@ -178,29 +170,49 @@ static inline void mod_hook_restore_slot(ModHookRecord *r) {
     r->active = 0u;
 }
 
+/* Self-heal a stale orphaned volatile-arena BL left in retained DRAM from a prior boot.
+ * Returns 1 if healed back to stock_word, 0 otherwise. */
+static inline int mod_hook_heal_stale_bl(uint32_t va, uint32_t stock_word) {
+    if ((va & 1u) != 0u || mod_addr_is_redline(va, 4u)) return 0;
+    uint32_t lo = va & 0x7FFFFFFFu;
+    uint32_t irq_flags = mod_hook_lock();
+    int healed = 0;
+    if (mod_hook_find_slot(lo, 4u) < 0) {
+        mod_dcache_clean_inv(lo, 4u);
+        uint32_t cur = mod_read_u32(lo);
+        uint32_t tgt = mod_decode_thumb_bl(lo, cur);
+        if (cur != stock_word && tgt != 0u && mod_is_volatile_code_va(tgt)) {
+            mod_write_u32_dual(lo, stock_word);
+            healed = 1;
+        }
+    }
+    mod_hook_unlock(irq_flags);
+    return healed;
+}
+
 static inline uint32_t mod_hook_rollback_module(uint8_t mod_id) {
     uint32_t restored = 0u;
-    mod_hook_lock();
+    uint32_t irq_flags = mod_hook_lock();
     for (int i = (int)g_mod_hook_count - 1; i >= 0; --i) {
         if (g_mod_hooks[i].active && g_mod_hooks[i].mod_id == mod_id) {
             mod_hook_restore_slot(&g_mod_hooks[i]);
             restored++;
         }
     }
-    mod_hook_unlock();
+    mod_hook_unlock(irq_flags);
     return restored;
 }
 
 static inline uint32_t mod_hook_rollback_all(void) {
     uint32_t restored = 0u;
-    mod_hook_lock();
+    uint32_t irq_flags = mod_hook_lock();
     for (int i = (int)g_mod_hook_count - 1; i >= 0; --i) {
         if (g_mod_hooks[i].active) {
             mod_hook_restore_slot(&g_mod_hooks[i]);
             restored++;
         }
     }
-    mod_hook_unlock();
+    mod_hook_unlock(irq_flags);
     return restored;
 }
 

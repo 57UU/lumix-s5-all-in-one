@@ -7,7 +7,7 @@
  *   - 0x090C60C0(u32 tgt), 0x090C60CC(u32 spd), 0x090C60C9(u8 flag) : 0x1D pack_fn sources
  *   - 0x090C66D4(u8)                : electronic lens mounted (0 = manual -> hard bypass!)
  *   - 0x090C680C(u8)                : lens ready flag (0 -> do not enqueue!)
- *   - 0x08CC1818(u8)                : focus mode (0=AFS, 1=AFC, 2=MF; gated to MF for safety)
+ *   - 0x090C946F(u8)                : focus mode (3=MF, 5/6=AFC; gated to MF for safety)
  *   - 0x090C6094(u32)               : half-shutter / AF-ON pressed -> abort & yield to photographer
  *   - 0x08B26380(u32)               : 1 kHz hardware timer
  *
@@ -27,7 +27,7 @@
 #define ABF_VA_FLAG         0x090C60C9u
 #define ABF_VA_ELEC_LENS    0x090C66D4u
 #define ABF_VA_LENS_RDY     0x090C680Cu
-#define ABF_VA_FOCUS_MODE   0x08CC1818u /* 2 = MF */
+#define ABF_VA_FOCUS_MODE   0x090C946Fu /* 3 = MF */
 #define ABF_VA_HALF_SHUTTER 0x090C6094u
 #define ABF_VA_TIMER_1KHZ   0x08B26380u
 
@@ -125,7 +125,7 @@ static void abf_tick(void *ctx, uint32_t now_ms) {
 
     if (!abf_lens_safe() ||
         *(const volatile uint32_t *)(uintptr_t)ABF_VA_HALF_SHUTTER != 0u ||
-        *(const volatile uint8_t  *)(uintptr_t)ABF_VA_FOCUS_MODE != 2u) {
+        *(const volatile uint8_t  *)(uintptr_t)ABF_VA_FOCUS_MODE != 3u) {
         abf_send_stop();
         s_state = ABF_ABORTED;
         return;
@@ -197,7 +197,7 @@ static void abf_act_run(void *ctx) {
     (void)ctx;
     if (!s_has_a || !s_has_b) { abf_toast("请先设定A和B", "Set A & B first"); return; }
     if (!abf_lens_safe())     { abf_toast("镜头未就绪", "Lens not ready"); return; }
-    if (*(const volatile uint8_t *)(uintptr_t)ABF_VA_FOCUS_MODE != 2u) {
+    if (*(const volatile uint8_t *)(uintptr_t)ABF_VA_FOCUS_MODE != 3u) {
         abf_toast("请切换至MF模式", "Switch to MF mode");
         return;
     }

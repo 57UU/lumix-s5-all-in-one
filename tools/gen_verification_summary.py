@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Aggregate all v1.2.0 offline verification reports and dist artifact hashes into
+"""Aggregate all v1.2.1 offline verification reports and dist artifact hashes into
 reports/verification_summary.json. Also sanitizes any absolute repo prefix inside
 boot_integrity_*.json reports."""
 
@@ -80,7 +80,7 @@ def main() -> None:
             }
 
     summary = {
-        "version": "1.2.0",
+        "version": "1.2.1",
         "target_hardware": "Panasonic Lumix DC-S5 / DC-S5D (MC801 / FW V2.90)",
         "architecture": "Unified Base (S5BV, ABI v4) + Core S5_MOD.BIN + 8 ABI v4 S5_MODS/*.S5P + Luminol ABI v3 S5P3 Runtime (MODS/LIST.TXT)",
         "hardware_tested": True,

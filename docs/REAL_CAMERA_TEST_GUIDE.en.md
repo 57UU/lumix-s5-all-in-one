@@ -52,9 +52,9 @@ Use alongside the **[Install & Upgrade Guide](INSTALL_GUIDE.en.md)** to verify e
 
 ---
 
-## `v1.2.0` Real-Camera Priority Verification Checklist
+## `v1.2.1` Real-Camera Priority Verification Checklist
 
-> ⚠️ **Beta Prerelease Notice (Limited Testing — Use with Caution)**: `v1.2.0-beta` has **not** undergone exhaustive real-camera testing. Known bugs remain and certain scenarios **may cause freezes, stutter, or unexpected reboots** (recoverable via battery pull or flashing back official V2.90). Use with caution and do not rely on it for critical shoots; please update `S5___V30.bin` as well when upgrading from `v1.1.x`. **Developers are welcome to fork, debug, and submit PRs.**
+> ℹ️ **Official Release `v1.2.1` Verification Notice**: This release passes all offline gates (54 protected-region boot checks, 182/182 static guards, 48/48 QEMU regressions, and 9/9 LumiPrism tests). Keep battery ≥ 50% and an official `S5___V29.bin` recovery card ready; updating to the `v1.2.1` unified base `S5___V30.bin` is recommended when upgrading from `v1.1.x` or `v1.2.0-beta` for cold-boot lock hardening (ABI v4 compatible).
 
 1. **Cold-Boot Stability & Menu Fluidity**: Power on from a battery pull, open native menus and `ControlCenter`, and verify clean startup plus responsive dial/touch toggling.
 2. **Extended-Use Stability & Zero Half-Screen Render**: Shoot, enter playback, switch LCD/EVF, and enter/exit `ControlCenter` repeatedly over 10+ minutes; confirm it never hangs unable to enter or renders only the top half.
@@ -62,7 +62,14 @@ Use alongside the **[Install & Upgrade Guide](INSTALL_GUIDE.en.md)** to verify e
 4. **Stock AF Model Suppression (Stock Only in Mode 0)**: In Modes 1–10, verify factory HW face detection no longer interferes; switching back to Mode 0 cleanly restores stock AF.
 5. **Real AI Autofocus Takeover**: Place a person/vehicle off-center in Tracking / 1-Area+ / Zone+ AF with Mode 1 or 2 and half-press shutter; confirm the lens focuses onto the AI-detected subject box while MF mode stays untouched.
 6. **4-Part AI Stability Check**:
-   - **Confidence Gate**: Cluttered backgrounds no longer flash low-confidence false boxes.
-   - **Highest-Confidence Default**: With multiple subjects in frame, defaults to the highest-confidence target.
-   - **Sticky Lock**: Secondary subjects entering frame do not cause rapid lock jumping.
-   - **1 s Occlusion Memory**: Brief occlusion or brief frame exit holds lock instead of jumping to bystanders and reacquires immediately on return.
+   - **Strict Confidence Gate + NMS + 2-Frame Debounce**: Cluttered backgrounds no longer spam false boxes (`< 0.62` dropped, overlapping duplicates removed via NMS, capped at 4 clean boxes).
+   - **Highest-Confidence Priority & Switching**: Defaults to the highest-confidence target; switches smoothly if a stronger challenger leads by `+0.10` for ~0.5 s (15 frames) or after the locked subject leaves frame.
+   - **1.5 s Wide-Gate Reacquisition Memory**: When the locked subject briefly leaves frame or is occluded (≤ 1.5 s) and returns, focus rapidly reacquires it.
+7. **Burst AF-C / EFC / 12-bit JPEG-Only Check**:
+   - **Tier 3 (E-12bit)**: Set camera quality to **JPEG-only**, test AF-S and AF-C (with AF-C Burst = Max), and verify with `python3 tools/calc_burst_fps.py <dir>` that AF-C no longer stalls at ~4.4 fps.
+   - **Tier 4 (Mech-EFC + E-12bit)**: Test EFC on Dial I in AF-S and AF-C; confirm EFC shutter mode is preserved and accelerated.
+   - **Dial-II `H+`**: Confirm automatic E-Shutter switch and unlocked AF-C speed.
+8. **In-Camera Safe Format Check**:
+   - Enable **Safe SD Format** under System & Audio, then run native **Format (Slot 1)**.
+   - Confirm formatting completes cleanly and exits back to menu without hanging.
+   - Verify `DCIM\` media is purged while `S5_MOD.BIN`, `S5_MODS\`, `S5_CC.CFG`, `LUT\`, and `S5_AF\` remain intact across reboot.

@@ -19,7 +19,7 @@ OUT_JSON = ROOT / "build" / "s5_version.json"
 
 VER_MAJOR = 1
 VER_MINOR = 2
-VER_PATCH = 0
+VER_PATCH = 1
 VER_MAGIC = 0x52563553  # "S5VR"
 
 

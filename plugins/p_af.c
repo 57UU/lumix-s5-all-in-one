@@ -103,9 +103,24 @@ void __aeabi_memclr4(void *dst, uint32_t n) { __aeabi_memset(dst, n, 0); }
 #define AF_CDNN_LOAD_TGT    0x068099B6u
 #define AF_CDNN_MAGIC       0x4E4E4443u /* "CDNN" */
 #define AF_CDNN_MAX_BYTES   0x00400000u /* 4 MiB */
-#define AF_CEVA_IS_RUN_FN   0x067977B6u /* u8 (void): returns [0x08D30E54] */
-#define AF_CEVA_STOP_FN     0x067977BCu /* u32 (void): locked IPC cmd 3 stop CEVA-XM4 */
-#define AF_CEVA_START_FN    0x067976FAu /* u32 (void): locked IPC cmd 0 start CEVA-XM4 & reload *(0x08AA7AE4) */
+#define AF_CEVA_STATE_VA    0x08D30E54u /* +0=running, +1=starting, +2=net_loaded, +3=ready */
+#define AF_CEVA_IS_RUN_FN   0x067977B6u /* u8 (void): returns [0x08D30E54+0] */
+#define AF_CEVA_STOP_FN     0x067977BCu /* u32 (void): locked stop CEVA-XM4 (clears +0, +2, +3) */
+#define AF_CEVA_START_FN    0x067976FAu /* u32 (void): async IPC cmd 2 start CEVA-XM4 (+0=1 via CB 0x067976BE) */
+#define AF_CEVA_LOAD_FN     0x0679782Cu /* u32 (void): async IPC cmd 3 load CDNN net (+2=1,+3=1 via CB 0x06797814) */
+#define AF_CEVA_IS_LOAD_FN  0x0679785Au /* u8 (void): returns [0x08D30E54+2] (checked by Pipe3 gate 0x067F35D0) */
+#define AF_PIPE3_BUSY_VA    0x08AA7B74u /* u8: 0x08AA7B70+4 Pipe 3 submit busy flag */
+#define AF_RTOS_DLY_TSK_FN  0x066C23E8u /* void (uint32_t ms): RTOS dly_tsk */
+/* Verified stock Subject/Face AE input structs (0x066F9D04, 0x066FA6D0, 0x06702E12, 0x067513FE): */
+#define AF_AE_FACE_CNT_VA   0x090C723Cu /* u8: 0x090C714C+0xF0 count copied to AE [r4+0xA68] by 0x067513FE */
+#define AF_AE_FACE_REFW_VA  0x090C7240u /* u32: ref width copied to AE [r4+0xA6C] */
+#define AF_AE_FACE_REFH_VA  0x090C7244u /* u32: ref height copied to AE [r4+0xA70] */
+#define AF_AE_SUBJ_BOX_VA   0x090C7970u /* u32 x1,y1,x2,y2 (0x090C5D30+0x1C40..4C) */
+#define AF_AE_SUBJ_TYPE_VA  0x090C7980u /* u8: 0=none, 3=subject fine box, 4=Ch1 slot0 face */
+#define AF_AE_SUBJ_EN_VA    0x090C7990u /* u8: 0x090C5D30+0x1C60 AE subject active flag -> AE [r4+0xA7C] */
+#define AF_AE_SUBJ_MODE_VA  0x090C7991u /* u8: 1..3 sets AE shared flag [0x08C432F0+0x2E]=1 via 0x06702E24 */
+#define AF_AE_SUBJ_REFW_VA  0x090C7996u /* u16: ref width -> AE [r4+0xA7E] */
+#define AF_AE_SUBJ_REFH_VA  0x090C7998u /* u16: ref height -> AE [r4+0xA80] */
 
 #define AF_DSP_OUT_BL       0x067F3720u /* bl 0x06768D60: 40x16B DSP dets -> ARM router */
 #define AF_DSP_OUT_TGT      0x06768D60u
@@ -180,6 +195,8 @@ static uint8_t  g_af_mode        = 0u; /* 0=stock, 1=Video Anti-Pulse, 2=Snap Fa
 static uint8_t  g_af_damp_lvl    = 0u; /* 0=gentle, 1=standard, 2=strong */
 static uint8_t  g_af_cdnn_prof   = 0u; /* 0..10: 11-mode subject category + model selector */
 static uint8_t  g_af_slot_mask   = 0x3Fu;
+static uint8_t g_afs_delayed;
+static uint32_t g_afs_last_ms;
 static uint8_t  g_af_afs_mode    = 0u; /* 0=stock, 1=AF-S Fast, 2=AF-S Precision, 3=Fast+Precision */
 static uint8_t  g_af_touch_track = 0u; /* 0=auto(AI mode), 1=always AI box+touch select, 2=+Tap-to-Track arbitrary */
 
@@ -187,7 +204,8 @@ static uint8_t  g_af_touch_track = 0u; /* 0=auto(AI mode), 1=always AI box+touch
 static uint32_t    g_last_tap_seq   = 0u;
 static uint16_t    g_live_img_w     = 384u;
 static uint16_t    g_live_img_h     = 256u;
-static S5AfLiveBox g_ai_snap[S5_AF_MAX_BOXES];
+#define AF_DSP_CAPACITY 40u /* four groups of ten, independent of OSD capacity */
+static S5AfLiveBox g_ai_snap[AF_DSP_CAPACITY];
 static uint8_t     g_ai_snap_cnt    = 0u;
 
 /* User-tapped AI subject selection lock */
@@ -253,16 +271,19 @@ static uint32_t g_af_filt_hits   = 0u;
 static uint32_t g_af_lidar_hits  = 0u;
 static volatile uint8_t g_cdnn_loading = 0u;
 
-/* ---- Unified Sticky Subject Lock + Fixed-Point One-Euro + Occlusion Memory (Auto & Touch!) ---- */
+/* ---- Unified Sticky Subject Lock + Fixed-Point One-Euro + Re-Entry Memory (Auto & Touch!) ---- */
 #define AF_LOCK_IDLE        0u
 #define AF_LOCK_ACTIVE      1u
 #define AF_LOCK_COAST       2u
-#define AF_COAST_MAX_MS     1000u /* 1.0s occlusion / brief-exit memory window */
-#define AF_COAST_MAX_FRAMES 32u   /* Fallback frame cap when 1kHz timer is static (e.g. QEMU) */
-#define AF_COAST_AF_HOLD_MS 350u  /* Keep feeding memory box to AF engine for first 350ms to prevent hunting */
-#define AF_COAST_AF_HOLD_FR 11u   /* Frame-based hold fallback (~350ms @ 30fps) */
-#define AF_SWITCH_MARGIN_U8 38u   /* Challenger must beat locked target by +0.15 (+38/255) ... */
-#define AF_SWITCH_STREAK    10u   /* ... for 10 consecutive frames (~330ms) before auto-switching */
+#define AF_COAST_MAX_MS     1500u /* 1.5s occlusion / brief-exit memory window for fast re-capture */
+#define AF_COAST_MAX_FRAMES 45u   /* Fallback frame cap when 1kHz timer is static (~1.5s @ 30fps) */
+#define AF_COAST_AF_HOLD_MS 450u  /* Keep feeding memory box to AF/AE for first 450ms to prevent hunting */
+#define AF_COAST_AF_HOLD_FR 14u   /* Frame-based hold fallback (~450ms @ 30fps) */
+#define AF_SWITCH_MARGIN_U8 25u   /* Challenger must beat locked target by +0.10 (+25/255) ... */
+#define AF_SWITCH_STREAK    15u   /* ... for 15 consecutive frames (~500ms) before auto-switching */
+#define AF_ACQ_INSTANT_F32  0x3F400000u /* >= 0.75f locks in 1 frame; 0.62..0.75 requires 2 frames */
+#define AF_NMS_IOU_Q8       115u  /* IoU >= 0.45 (115/256) suppresses overlapping duplicate boxes */
+#define AF_DISP_MAX_BOXES   4u    /* Cap displayed boxes to primary + top 3 high-conf subjects */
 
 static uint8_t  g_lock_state     = AF_LOCK_IDLE;
 static uint8_t  g_lock_user      = 0u; /* 1=user-tapped subject (never auto-switched) */
@@ -287,10 +308,14 @@ static uint16_t g_lock_sm_y1     = 0u;
 static uint16_t g_lock_sm_x2     = 0u;
 static uint16_t g_lock_sm_y2     = 0u;
 static uint8_t  g_lock_af_valid  = 0u; /* 1 when Focus-Window Builder hook should inject g_lock_sm_* into 0x090C663C */
-static uint8_t  g_chal_streak    = 0u; /* Consecutive frames a much stronger challenger beat locked subject */
+static uint8_t  g_chal_streak    = 0u; /* Consecutive frames a stronger challenger beat locked subject */
 static uint16_t g_chal_cx        = 0u;
 static uint16_t g_chal_cy        = 0u;
 static uint8_t  g_chal_cls       = 0u;
+static uint8_t  g_acq_streak     = 0u; /* Anti-flicker 2-frame confirmation for moderate new detections */
+static uint16_t g_acq_cx         = 0u;
+static uint16_t g_acq_cy         = 0u;
+static uint8_t  g_acq_cls        = 0u;
 static uint32_t g_af_inject_hits = 0u; /* Real 0x066F9BE0 -> 0x090C663C AF focus takeover injections */
 static uint32_t g_af_hwface_blk  = 0u; /* Stock HW ISP face detections suppressed */
 static int32_t  g_trk_ow         = 384;
@@ -334,7 +359,7 @@ static uint32_t g_lidar_errs      = 0u;
 #define MF_KEY_MSG_FN             0x06642D22u
 #define MF_KEY_LATCHED_PKT        0x08CA967Cu
 #define MF_LENS_MOUNTED_VA        0x090C66D4u /* 0 = manual lens */
-#define MF_FOCUS_MODE_VA          0x08CC1818u /* 0=AFS, 1=AFC, 2=MF (0x08CC84E2/0x08AA0CBF were LCD flip!) */
+#define MF_FOCUS_MODE_VA          0x090C946Fu /* 0x090C9408+0x67: 3=MF, 5/6=AFC, others=AFS (0x066FAF5E verified) */
 #define MF_DISP_MODE_VA           0x08AA0CA7u /* 2 = Playback */
 #define MF_JOY_CENTER_BIT         0x00000010u /* bank B2 */
 
@@ -345,7 +370,7 @@ static uint8_t  g_mf_pulse_state  = 0u; /* 0=idle, 1=pressed awaiting 60ms relea
 static uint32_t g_mf_pulse_ts     = 0u;
 static uint32_t g_mf_last_poll_ts = 0u;
 
-static inline uint32_t af_abs32(int32_t v) { return (v < 0) ? (uint32_t)(-v) : (uint32_t)v; }
+static inline uint32_t af_abs32(int32_t v) { return (v < 0) ? (0u - (uint32_t)v) : (uint32_t)v; }
 
 /* Zero-VFP IEEE-754 float32 [0.0, 1.0] -> uint8_t confidence [0..255] */
 static uint8_t af_f32_to_conf_u8(uint32_t bits) {
@@ -479,7 +504,7 @@ static void mfasst_poll_tick(void) {
     g_mf_last_poll_ts = now;
     if (*(const volatile uint8_t *)(uintptr_t)MF_DISP_MODE_VA == 2u) return;
     if (*(const volatile uint8_t *)(uintptr_t)MF_LENS_MOUNTED_VA != 0u) return; /* manual lenses only */
-    if (g_mfasst_mf_gate && *(const volatile uint8_t *)(uintptr_t)MF_FOCUS_MODE_VA != 2u) return;
+    if (g_mfasst_mf_gate && *(const volatile uint8_t *)(uintptr_t)MF_FOCUS_MODE_VA != 3u) return;
     uint8_t s1 = (*(const volatile uint32_t *)(uintptr_t)AF_HALF_SHUTTER_VA != 0u) ? 1u : 0u;
     if (s1 && !g_mf_prev_s1 && g_mf_pulse_state == 0u) {
         mfasst_send_joy_center(1);
@@ -747,14 +772,18 @@ static uint32_t af_afs_step_hook(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t
 /* ---- Hook 4c: AF-S Peak Confirmation Speedup & Low-Contrast Anti-False-Lock (0x065FF0BA) ---- */
 static uint32_t af_afs_confirm_hook(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
     uint32_t res = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t))(uintptr_t)(AF_AFS_CONF_TGT | 1u))(r0, r1, r2, r3);
-    if (g_af_afs_mode != 0u) {
+    uint32_t now = *(const volatile uint32_t *)(uintptr_t)AF_TIMER_1KHZ_VA;
+    if (now - g_afs_last_ms > 500u || res < 2u) g_afs_delayed = 0u;
+    g_afs_last_ms = now;
+    if (g_af_afs_mode != 0u && res >= 2u) {
         uint32_t sharp = af_read_center_sharpness_q10();
         if ((g_af_afs_mode == 1u || g_af_afs_mode == 3u) && res == 2u && sharp >= 520u) {
             /* Crisp high-SNR peak: promote confirmation to cut 1-2 redundant frames */
             g_af_hits++;
             return 3u;
         }
-        if ((g_af_afs_mode == 2u || g_af_afs_mode == 3u) && res >= 3u && sharp < 90u) {
+        if ((g_af_afs_mode == 2u || g_af_afs_mode == 3u) && res >= 3u && sharp < 90u && !g_afs_delayed) {
+            g_afs_delayed = 1u;
             /* Very low contrast / dim noise: require 1 extra verification frame to prevent false green box */
             g_af_hits++;
             return 2u;
@@ -822,6 +851,13 @@ static uint32_t af_s4_sched_hook(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t
             } else {
                 uint32_t dx = af_abs32((int32_t)cx - (int32_t)g_s4_last_cx);
                 uint32_t dy = af_abs32((int32_t)cy - (int32_t)g_s4_last_cy);
+                /* The original thresholds are in 384x256 detector pixels. */
+                uint32_t rw = *(const volatile uint16_t *)(uintptr_t)AF_CDNN_REF_W_VA;
+                uint32_t rh = *(const volatile uint16_t *)(uintptr_t)AF_CDNN_REF_H_VA;
+                if (rw >= 128u && rw <= 4096u && rh >= 96u && rh <= 4096u) {
+                    if (rw != 384u) dx = (dx * 384u + rw / 2u) / rw;
+                    if (rh != 256u) dy = (dy * 256u + rh / 2u) / rh;
+                }
                 uint32_t vel = dx + dy;
                 /* Zero-VFP integer One Euro Adaptive Filter (Gemini Report Sec 4.5):
                  * stationary/micro-jitter (vel < 10) -> low alpha (35%) to kill box tremor;
@@ -829,7 +865,7 @@ static uint32_t af_s4_sched_hook(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t
                 uint32_t alpha_q8 = (vel < 10u) ? 90u : ((vel >= 48u) ? 244u : (90u + ((vel - 10u) * 154u) / 38u));
                 uint16_t sm_cx = (uint16_t)(((uint32_t)cx * alpha_q8 + (uint32_t)g_s4_last_cx * (256u - alpha_q8)) >> 8);
                 uint16_t sm_cy = (uint16_t)(((uint32_t)cy * alpha_q8 + (uint32_t)g_s4_last_cy * (256u - alpha_q8)) >> 8);
-                if (vel < 24u && sm_cx >= hw && sm_cy >= hh &&
+                if (!g_lock_af_valid && vel < 24u && sm_cx >= hw && sm_cy >= hh &&
                     (uint32_t)(sm_cx + hw) <= 4096u && (uint32_t)(sm_cy + hh) <= 4096u) {
                     box[0] = (uint32_t)(sm_cx - hw);
                     box[1] = (uint32_t)(sm_cy - hh);
@@ -844,8 +880,8 @@ static uint32_t af_s4_sched_hook(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t
                 } else {
                     g_s4_new_streak = 0u;
                 }
-                g_s4_last_cx = sm_cx;
-                g_s4_last_cy = sm_cy;
+                g_s4_last_cx = g_lock_af_valid ? cx : sm_cx;
+                g_s4_last_cy = g_lock_af_valid ? cy : sm_cy;
             }
             g_s4_lost_ts = now;
         } else {
@@ -882,7 +918,7 @@ static uint8_t g_loaded_pack_idx = 0u; /* 0=stock flash, 1=ALL, 2=SMALL_EYE, 3=V
 static uint8_t g_wanted_pack_idx = 0u; /* Cached request to avoid re-scanning SD when fallback active */
 
 static int af_validate_cdnn_file_hdr(const char *path, uint16_t exp_cls) {
-    uint8_t hdr[64];
+    uint8_t hdr[64] __attribute__((aligned(4)));
     uint32_t got = 0u;
     if (!g_af_api || !path) return 0;
     if (!g_af_api->fs_read_file(path, hdr, sizeof(hdr), &got) || got < 64u) return 0;
@@ -940,8 +976,13 @@ static int af_stream_pack_into_buf(uint8_t pidx, uint8_t *dst, uint32_t max_len,
         uint32_t magic       = *(const volatile uint32_t *)(const void *)dst;
         uint32_t scratch_req = *(const volatile uint32_t *)(const void *)(dst + 12u);
         uint16_t ncls        = *(const volatile uint16_t *)(const void *)(dst + 16u);
-        if (magic == AF_CDNN_MAGIC && scratch_req <= 0x01D08000u && ncls == exp_cls) {
-            g_af_api->dcache_clean_inv((uint32_t)(uintptr_t)dst, got);
+        /* Studio v3 (0x801f) exports padded 4 MiB images. Offset 8 is
+         * not a byte count. Keep legacy and single-class formats separate. */
+        uint32_t version = *(const volatile uint32_t *)(const void *)(dst + 4u);
+        int complete = is_sng || version != 0x801Fu || got == AF_CDNN_MAX_BYTES;
+        if (complete && magic == AF_CDNN_MAGIC && scratch_req <= 0x01D08000u && ncls == exp_cls) {
+            g_af_api->dcache_clean_inv(((uint32_t)(uintptr_t)dst) & 0x7FFFFFFFu, got);
+            __asm__ volatile("dsb sy" ::: "memory");
             g_af_cdnn_loaded++;
             if (!is_sng) g_loaded_pack_idx = actual_pidx;
             return 1;
@@ -952,33 +993,72 @@ static int af_stream_pack_into_buf(uint8_t pidx, uint8_t *dst, uint32_t max_len,
         uint32_t rc = ((uint32_t (*)(uint32_t, uint8_t *, uint32_t))(uintptr_t)(AF_CDNN_LOAD_TGT | 1u))(
             AF_CDNN_FLASH_MULTI, dst, cap);
         if (rc == 0u) {
-            g_af_api->dcache_clean_inv((uint32_t)(uintptr_t)dst, cap);
+            g_af_api->dcache_clean_inv(((uint32_t)(uintptr_t)dst) & 0x7FFFFFFFu, cap);
+            __asm__ volatile("dsb sy" ::: "memory");
             g_loaded_pack_idx = 0u;
         }
     }
     return 0;
 }
 
-/* Hot-swap the live 4 MiB CEVA-XM4 DRAM model buffer @ *(0x08AA7AE4) immediately when user
- * switches AI subject category in LumiPrism menu — stops & restarts CEVA-XM4 DSP via stock
- * locked IPC (0x067977BC -> overwrite + cache sync -> 0x067976FA) so DSP actually reloads weights! */
+/* Helper: bounded sleep using RTOS dly_tsk(0x066C23E8) on real camera (no-op in stubbed QEMU). */
+static void af_ceva_delay_ms(uint32_t ms) {
+    if (mod_read_u16(AF_RTOS_DLY_TSK_FN) != 0u) {
+        ((void (*)(uint32_t))(uintptr_t)(AF_RTOS_DLY_TSK_FN | 1u))(ms);
+    }
+}
+
+/* Hot-swap the live 4 MiB CEVA-XM4 DRAM model buffer @ *(0x08AA7AE4) safely:
+ * Verified disassembly sequence (0x067977BC / 0x067976FA / 0x0679782C / 0x067F35D0):
+ *  1) Wait if async START is already in progress ([0x08D30E54+1] != 0) so we never race its mutex.
+ *  2) Call CEVA_STOP (0x067977BC) -> stops DSP and clears [+0], [+2], [+3].
+ *  3) Write 4 MiB model into live buffer + D-Cache clean/inv on cached alias (live_va & 0x7FFFFFFF).
+ *  4) Call CEVA_START (0x067976FA) -> wait until [+0]==1 && [+1]==0 (callback 0x067976BE finished).
+ *  5) Clear Pipe 3 busy flag [0x08AA7B74]=0 and call CEVA_LOAD (0x0679782C) -> wait until [+2]==1!
+ *     Without step 5, Pipe 3 gate 0x067F35D0 (checks 0x0679785A() == [+2]) rejects every frame forever! */
 static void af_cdnn_hot_reload_if_needed(uint8_t want_pack) {
-    if ((want_pack == g_wanted_pack_idx && (want_pack == 0u ? g_loaded_pack_idx == 0u : g_loaded_pack_idx > 0u)) ||
-        g_cdnn_loading) return;
+    if (g_cdnn_loading) return;
+    volatile uint8_t *ceva_st = (volatile uint8_t *)(uintptr_t)AF_CEVA_STATE_VA;
+    int has_dsp_ctl = (mod_read_u16(AF_CEVA_STOP_FN) != 0u && mod_read_u16(AF_CEVA_START_FN) != 0u &&
+                       mod_read_u16(AF_CEVA_IS_RUN_FN) != 0u);
+    int has_load_fn = (mod_read_u16(AF_CEVA_LOAD_FN) != 0u);
+    int has_dly     = (mod_read_u16(AF_RTOS_DLY_TSK_FN) != 0u);
+
+    /* Self-heal: if DSP is running (+0==1) but network unloaded (+2==0), re-issue CEVA_LOAD immediately! */
+    int need_pack_swap = !(want_pack == g_wanted_pack_idx &&
+                           (want_pack == 0u ? g_loaded_pack_idx == 0u : g_loaded_pack_idx > 0u));
+    if (!need_pack_swap) {
+        if (has_dsp_ctl && has_load_fn && ceva_st[0] != 0u && ceva_st[1] == 0u && ceva_st[2] == 0u) {
+            *(volatile uint8_t *)(uintptr_t)AF_PIPE3_BUSY_VA = 0u;
+            (void)((uint32_t (*)(void))(uintptr_t)(AF_CEVA_LOAD_FN | 1u))();
+            if (has_dly) {
+                for (uint32_t t = 0u; t < 80u && ceva_st[2] == 0u; ++t) af_ceva_delay_ms(10u);
+            }
+        }
+        return;
+    }
+
     uint32_t live_va = *(const volatile uint32_t *)(uintptr_t)AF_CDNN_MODEL1_PTR_VA;
     uint32_t live_lo = live_va & 0x7FFFFFFFu;
     /* Only hot-swap if boot allocator 0x067E05BC has already mapped a valid Bank-0/DRAM model buffer */
     if (live_lo < 0x06000000u || live_lo > (0x40000000u - AF_CDNN_MAX_BYTES) ||
         mod_addr_is_redline(live_lo, AF_CDNN_MAX_BYTES)) return;
+    if (!has_dsp_ctl) return;
 
     g_cdnn_loading = 1u;
-    int has_dsp_ctl = (mod_read_u16(AF_CEVA_STOP_FN) != 0u && mod_read_u16(AF_CEVA_START_FN) != 0u &&
-                       mod_read_u16(AF_CEVA_IS_RUN_FN) != 0u);
-    uint8_t dsp_was_running = 0u;
-    if (has_dsp_ctl) {
-        dsp_was_running = ((uint8_t (*)(void))(uintptr_t)(AF_CEVA_IS_RUN_FN | 1u))();
-        if (dsp_was_running) {
-            (void)((uint32_t (*)(void))(uintptr_t)(AF_CEVA_STOP_FN | 1u))();
+    /* Wait if an earlier async CEVA_START is still holding the CEVA mutex ([+1] == 1) */
+    if (ceva_st[1] != 0u && has_dly) {
+        for (uint32_t t = 0u; t < 80u && ceva_st[1] != 0u; ++t) af_ceva_delay_ms(10u);
+    }
+    if (ceva_st[1] != 0u) { g_cdnn_loading = 0u; return; }
+
+    uint8_t dsp_was_running = ((uint8_t (*)(void))(uintptr_t)(AF_CEVA_IS_RUN_FN | 1u))();
+    uint8_t dsp_was_loaded  = ceva_st[2];
+    if (dsp_was_running) {
+        (void)((uint32_t (*)(void))(uintptr_t)(AF_CEVA_STOP_FN | 1u))();
+        if (((uint8_t (*)(void))(uintptr_t)(AF_CEVA_IS_RUN_FN | 1u))()) {
+            g_cdnn_loading = 0u;
+            return;
         }
     }
 
@@ -990,7 +1070,8 @@ static void af_cdnn_hot_reload_if_needed(uint8_t want_pack) {
             uint32_t rc = ((uint32_t (*)(uint32_t, uint8_t *, uint32_t))(uintptr_t)(AF_CDNN_LOAD_TGT | 1u))(
                 AF_CDNN_FLASH_MULTI, dst, AF_CDNN_MAX_BYTES);
             if (rc == 0u && g_af_api) {
-                g_af_api->dcache_clean_inv(live_va, AF_CDNN_MAX_BYTES);
+                g_af_api->dcache_clean_inv(live_lo, AF_CDNN_MAX_BYTES);
+                __asm__ volatile("dsb sy" ::: "memory");
                 g_loaded_pack_idx = 0u;
                 g_wanted_pack_idx = 0u;
             }
@@ -1001,15 +1082,31 @@ static void af_cdnn_hot_reload_if_needed(uint8_t want_pack) {
             uint32_t rc = ((uint32_t (*)(uint32_t, uint8_t *, uint32_t))(uintptr_t)(AF_CDNN_LOAD_TGT | 1u))(
                 AF_CDNN_FLASH_MULTI, dst, AF_CDNN_MAX_BYTES);
             if (rc == 0u && g_af_api) {
-                g_af_api->dcache_clean_inv(live_va, AF_CDNN_MAX_BYTES);
+                g_af_api->dcache_clean_inv(live_lo, AF_CDNN_MAX_BYTES);
+                __asm__ volatile("dsb sy" ::: "memory");
                 g_loaded_pack_idx = 0u;
                 g_wanted_pack_idx = 0u;
             }
         }
     }
 
-    if (has_dsp_ctl && dsp_was_running) {
+    if (dsp_was_running || dsp_was_loaded) {
         (void)((uint32_t (*)(void))(uintptr_t)(AF_CEVA_START_FN | 1u))();
+        if (has_dly) {
+            for (uint32_t t = 0u; t < 80u && (ceva_st[0] == 0u || ceva_st[1] != 0u); ++t) {
+                af_ceva_delay_ms(10u);
+            }
+        }
+        /* Clear stale Pipe 3 busy flag and reload CDNN network so 0x067F35D0 gate ([+2]==1) reopens! */
+        *(volatile uint8_t *)(uintptr_t)AF_PIPE3_BUSY_VA = 0u;
+        if (has_load_fn && ceva_st[0] != 0u && ceva_st[2] == 0u) {
+            (void)((uint32_t (*)(void))(uintptr_t)(AF_CEVA_LOAD_FN | 1u))();
+            if (has_dly) {
+                for (uint32_t t = 0u; t < 80u && ceva_st[2] == 0u; ++t) {
+                    af_ceva_delay_ms(10u);
+                }
+            }
+        }
     }
     g_cdnn_loading = 0u;
 }
@@ -1165,9 +1262,10 @@ static void af_auto_extent_from_tap(const uint8_t *yp, uint32_t st, int32_t w, i
 
 /* Sample 8x8 zero-mean luma residual + local gradient signature inside inner 80% core of (cx, cy, bw, bh)
  * so surrounding background pixels at the 10% box margin never contaminate the subject template! */
-static void af_sample_tpl_8x8(const uint8_t *yp, uint32_t st, int32_t w, int32_t h,
+static inline __attribute__((always_inline)) uint32_t af_sample_core(const uint8_t *yp, uint32_t st, int32_t w, int32_t h,
                               int32_t cx, int32_t cy, int32_t bw, int32_t bh,
-                              int16_t out_y[64], int16_t out_g[64]) {
+                              int16_t out_y[64], int16_t *out_g, uint32_t limit) {
+    uint32_t sad_g = 0u;
     int32_t cw = (bw * 4) / 5;
     int32_t ch = (bh * 4) / 5;
     if (cw < 16) cw = 16;
@@ -1175,13 +1273,16 @@ static void af_sample_tpl_8x8(const uint8_t *yp, uint32_t st, int32_t w, int32_t
     int32_t x0 = cx - (cw >> 1);
     int32_t y0 = cy - (ch >> 1);
     int32_t mean = 0;
+    int32_t xs[8];
+    for (int32_t i = 0; i < 8; ++i)
+        xs[i] = af_clamp_i32(x0 + ((cw * (i * 2 + 1)) >> 4), 1, w - 2);
     for (int32_t j = 0; j < 8; ++j) {
         int32_t sy = af_clamp_i32(y0 + ((ch * (j * 2 + 1)) >> 4), 1, h - 2);
         const uint8_t *rm1 = yp + (uint32_t)(sy - 1) * st;
         const uint8_t *r0  = yp + (uint32_t)sy * st;
         const uint8_t *rp1 = yp + (uint32_t)(sy + 1) * st;
         for (int32_t i = 0; i < 8; ++i) {
-            int32_t sx = af_clamp_i32(x0 + ((cw * (i * 2 + 1)) >> 4), 1, w - 2);
+            int32_t sx = xs[i];
             int32_t v = (int32_t)r0[sx];
             int32_t gx = (int32_t)r0[sx + 1] - (int32_t)r0[sx - 1];
             int32_t gy = (int32_t)rp1[sx] - (int32_t)rm1[sx];
@@ -1189,28 +1290,45 @@ static void af_sample_tpl_8x8(const uint8_t *yp, uint32_t st, int32_t w, int32_t
             if (gy < 0) gy = -gy;
             uint32_t idx = (uint32_t)(j * 8 + i);
             out_y[idx] = (int16_t)v;
-            out_g[idx] = (int16_t)(gx + gy);
+            if (out_g) {
+                out_g[idx] = (int16_t)(gx + gy);
+            } else {
+                int32_t dg = gx + gy - g_trk_tpl_g[idx];
+                sad_g += (uint32_t)(dg < 0 ? -dg : dg);
+            }
             mean += v;
         }
     }
     mean >>= 6;
-    for (uint32_t k = 0u; k < 64u; ++k) {
-        out_y[k] = (int16_t)(out_y[k] - mean);
+    if (out_g) {
+        for (uint32_t k = 0; k < 64u; ++k) out_y[k] -= mean;
+        return 0u;
     }
+    /* The gradient contribution is final. Accumulate zero-mean residuals
+     * in blocks, stopping as soon as this candidate cannot win. */
+    uint32_t score = sad_g >> 2;
+    for (uint32_t k = 0; k < 64u; k += 8u) {
+        if (score >= limit) return limit;
+        #pragma clang loop unroll(full)
+        for (uint32_t i = k; i < k + 8u; ++i) {
+            int32_t dy = out_y[i] - mean - g_trk_tpl_y[i];
+            score += (uint32_t)(dy < 0 ? -dy : dy);
+        }
+    }
+    return score < limit ? score : limit;
+}
+
+static void af_sample_tpl_8x8(const uint8_t *yp, uint32_t st, int32_t w, int32_t h,
+                              int32_t cx, int32_t cy, int32_t bw, int32_t bh,
+                              int16_t out_y[64], int16_t out_g[64]) {
+    af_sample_core(yp, st, w, h, cx, cy, bw, bh, out_y, out_g, 0u);
 }
 
 static uint32_t af_score_cand_8x8(const uint8_t *yp, uint32_t st, int32_t w, int32_t h,
-                                  int32_t cx, int32_t cy, int32_t bw, int32_t bh) {
-    int16_t cy_buf[64], cg_buf[64];
-    af_sample_tpl_8x8(yp, st, w, h, cx, cy, bw, bh, cy_buf, cg_buf);
-    uint32_t sad_y = 0u, sad_g = 0u;
-    for (uint32_t k = 0u; k < 64u; ++k) {
-        int32_t dy = (int32_t)cy_buf[k] - (int32_t)g_trk_tpl_y[k];
-        int32_t dg = (int32_t)cg_buf[k] - (int32_t)g_trk_tpl_g[k];
-        sad_y += (uint32_t)(dy < 0 ? -dy : dy);
-        sad_g += (uint32_t)(dg < 0 ? -dg : dg);
-    }
-    return sad_y + (sad_g >> 2);
+                                  int32_t cx, int32_t cy, int32_t bw, int32_t bh, uint32_t limit) {
+    if (!limit) return 0u;
+    int16_t cy_buf[64];
+    return af_sample_core(yp, st, w, h, cx, cy, bw, bh, cy_buf, 0, limit);
 }
 
 /* Consume pending touchscreen tap command from S5AfLiveBus (AI multi-subject select OR arbitrary Tap-to-Track) */
@@ -1230,6 +1348,7 @@ static void af_process_tap_mailbox(void) {
         g_bt_active     = 0u;
         g_bt_coast      = 0u;
         g_chal_streak   = 0u;
+        g_acq_streak    = 0u;
         g_trk_active    = 0u;
         g_trk_pending   = 0u;
         return;
@@ -1293,6 +1412,7 @@ static void af_process_tap_mailbox(void) {
         g_bt_age        = 1u;
         g_bt_coast      = 0u;
         g_chal_streak   = 0u;
+        g_acq_streak    = 0u;
         g_trk_active    = 0u;
         g_trk_pending   = 0u;
         bus->touch_select_hits++;
@@ -1312,19 +1432,22 @@ static void af_process_tap_mailbox(void) {
 /* Hook 6e (0x067F380C -> 0x0673CB54): Live Y-plane frame submit observer for arbitrary Tap-to-Track!
  * Zero overhead (3 instructions) when no arbitrary Tap-to-Track is pending/active. */
 static uint32_t af_dsp_submit_hook(AfDspSubmitReq *req, void *cb_ctx) {
-    if (g_af_touch_track == 2u) {
+    if (g_af_touch_track == 2u && *(const volatile uint8_t *)(uintptr_t)MF_FOCUS_MODE_VA <= 1u) {
         af_process_tap_mailbox();
         if ((g_trk_pending || g_trk_active) && req) {
             uint32_t y_addr = req->y_addr;
             uint32_t stride = req->y_stride;
             uint32_t w      = req->img_w;
             uint32_t h      = req->img_h;
-            if (y_addr >= 0x06000000u && y_addr < 0xC0000000u &&
+            uint32_t y_lo = y_addr & 0x7FFFFFFFu;
+            if (y_lo >= 0x06000000u && y_lo < 0x40000000u &&
                 w >= 128u && w <= 1920u && h >= 96u && h <= 1280u &&
-                stride >= w && stride <= 4096u) {
+                stride >= w && stride <= 4096u && stride * h <= 0x40000000u - y_lo) {
                 const uint8_t *yp = (const uint8_t *)(uintptr_t)y_addr;
-                uint32_t y_lo = y_addr & 0x7FFFFFFFu;
-                if (g_af_api) {
+                if (g_trk_active && (g_trk_iw != (int32_t)w || g_trk_ih != (int32_t)h)) {
+                    g_trk_active = g_lock_af_valid = 0u;
+                }
+                if (g_af_api && y_addr == y_lo) {
                     /* Read-only DMA invalidate on cached alias (avoids evicting dirty CPU lines over live DMA Y plane!) */
                     if (g_af_api->dcache_inv_only) g_af_api->dcache_inv_only(y_lo, stride * h);
                     else if (g_af_api->dcache_clean_inv) g_af_api->dcache_clean_inv(y_lo, stride * h);
@@ -1365,33 +1488,38 @@ static uint32_t af_dsp_submit_hook(AfDspSubmitReq *req, void *cb_ctx) {
                     int32_t sr = (iw > 480) ? 36 : 24;
                     int32_t cstep = (iw > 480) ? 6 : 4;
                     int32_t best_x = pred_x, best_y = pred_y;
-                    uint32_t best_err = 0xFFFFFFFFu;
+                    /* Evaluate the predicted position first. Exact matches need no
+                     * search and equal scores must not walk toward the top left. */
+                    uint32_t best_err = af_score_cand_8x8(yp, stride, iw, ih, pred_x, pred_y,
+                                                          g_trk_bw, g_trk_bh, 0xFFFFFFFFu);
 
-                    for (int32_t dy = -sr; dy <= sr; dy += cstep) {
+                    for (int32_t dy = -sr; best_err && dy <= sr; dy += cstep) {
                         int32_t cy = pred_y + dy;
                         if (cy < (g_trk_bh >> 1) + 1 || cy >= ih - (g_trk_bh >> 1) - 1) continue;
-                        for (int32_t dx = -sr; dx <= sr; dx += cstep) {
+                        for (int32_t dx = -sr; best_err && dx <= sr; dx += cstep) {
+                            if (!dx && !dy) continue;
                             int32_t cx = pred_x + dx;
                             if (cx < (g_trk_bw >> 1) + 1 || cx >= iw - (g_trk_bw >> 1) - 1) continue;
-                            uint32_t e = af_score_cand_8x8(yp, stride, iw, ih, cx, cy, g_trk_bw, g_trk_bh);
+                            uint32_t e = af_score_cand_8x8(yp, stride, iw, ih, cx, cy, g_trk_bw, g_trk_bh, best_err);
                             if (e < best_err) { best_err = e; best_x = cx; best_y = cy; }
                         }
                     }
                     /* Fine 1px local refinement around coarse winner */
                     int32_t fx0 = best_x, fy0 = best_y;
-                    for (int32_t dy = -3; dy <= 3; ++dy) {
+                    for (int32_t dy = -3; best_err && dy <= 3; ++dy) {
                         int32_t cy = fy0 + dy;
                         if (cy < (g_trk_bh >> 1) + 1 || cy >= ih - (g_trk_bh >> 1) - 1) continue;
-                        for (int32_t dx = -3; dx <= 3; ++dx) {
+                        for (int32_t dx = -3; best_err && dx <= 3; ++dx) {
+                            if (!dx && !dy) continue;
                             int32_t cx = fx0 + dx;
                             if (cx < (g_trk_bw >> 1) + 1 || cx >= iw - (g_trk_bw >> 1) - 1) continue;
-                            uint32_t e = af_score_cand_8x8(yp, stride, iw, ih, cx, cy, g_trk_bw, g_trk_bh);
+                            uint32_t e = af_score_cand_8x8(yp, stride, iw, ih, cx, cy, g_trk_bw, g_trk_bh, best_err);
                             if (e < best_err) { best_err = e; best_x = cx; best_y = cy; }
                         }
                     }
                     /* Every 3rd frame: gentle 3-scale adaptation (94%, 100%, 106%) bounded to [0.5x..2.0x] initial size */
                     int32_t best_bw = g_trk_bw, best_bh = g_trk_bh;
-                    if ((++g_trk_frame_idx % 3u) == 0u) {
+                    if ((++g_trk_frame_idx % 3u) == 0u && best_err) {
                         static const uint16_t k_sc[2] = { 240u, 272u }; /* 0.9375x, 1.0625x in Q8 */
                         for (uint32_t si = 0u; si < 2u; ++si) {
                             int32_t nbw = af_clamp_i32((g_trk_bw * (int32_t)k_sc[si]) >> 8,
@@ -1400,7 +1528,7 @@ static uint32_t af_dsp_submit_hook(AfDspSubmitReq *req, void *cb_ctx) {
                             int32_t nbh = af_clamp_i32((g_trk_bh * (int32_t)k_sc[si]) >> 8,
                                                        af_clamp_i32(g_trk_init_bh >> 1, 20, 64),
                                                        af_clamp_i32(g_trk_init_bh * 2, 48, (ih * 3) / 5));
-                            uint32_t se = af_score_cand_8x8(yp, stride, iw, ih, best_x, best_y, nbw, nbh);
+                            uint32_t se = af_score_cand_8x8(yp, stride, iw, ih, best_x, best_y, nbw, nbh, best_err);
                             if (se + (best_err >> 5) < best_err) {
                                 best_err = se;
                                 best_bw = nbw;
@@ -1444,6 +1572,8 @@ static uint32_t af_dsp_submit_hook(AfDspSubmitReq *req, void *cb_ctx) {
                     bus->tap_track_frames++;
                 }
 
+                if (g_trk_active && !g_trk_coast)
+                    g_lock_last_ts = *(const volatile uint32_t *)(uintptr_t)AF_TIMER_1KHZ_VA;
                 /* Keep live coordinate scaling aligned with Y-plane dimensions */
                 if (g_trk_active && bus->magic == S5_AF_LIVE_MAGIC) {
                     int32_t x1 = af_clamp_i32(((g_trk_cx - (g_trk_bw >> 1)) * ow) / iw, 0, ow - 1);
@@ -1480,13 +1610,119 @@ static void af_write_cdnn_af_box(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t
     cbox[3] = y2;
     /* +0x10 = attr (non-zero subject class attr), +0x11 = status (2 = primary locked target checked by 0x0661DD3E/DE0E!) */
     *(volatile uint8_t *)(uintptr_t)AF_CDNN_BOX_ATTR_VA = (cls_id > 0u) ? cls_id : 1u;
+    __asm__ volatile("dmb sy" ::: "memory");
     *(volatile uint8_t *)(uintptr_t)AF_CDNN_BOX_STAT_VA = status;
 }
 
-static inline void af_clear_stock_hw_face_ch1(void) {
-    for (uint32_t i = 0u; i < 15u; ++i) {
+#define AF_AF_MODE_VA 0x090C946Fu /* 0x090C9408+0x67: 3=MF, 5/6=AFC, others=AFS (0x066FAF5E verified) */
+
+static int af_focus_allowed(void) {
+    return *(const volatile uint8_t *)(uintptr_t)AF_AF_MODE_VA != 3u &&
+           !*(const volatile uint8_t *)(uintptr_t)0x090C7AA2u &&
+           !*(const volatile uint32_t *)(uintptr_t)(0x090C5D30u + 0x620u);
+}
+
+/* The window builder can keep running after the last DSP callback. */
+static int af_has_target(void) {
+    if (!g_lock_af_valid) return 0;
+    uint16_t rw = *(const volatile uint16_t *)(uintptr_t)AF_CDNN_REF_W_VA;
+    uint16_t rh = *(const volatile uint16_t *)(uintptr_t)AF_CDNN_REF_H_VA;
+    if ((rw || rh) && (rw < 128u || rw > 4096u || rh < 96u || rh > 4096u)) return 0;
+    return (g_af_cdnn_prof || g_trk_active || g_lock_user) &&
+           af_focus_allowed() &&
+           (uint32_t)(*(const volatile uint32_t *)(uintptr_t)AF_TIMER_1KHZ_VA - g_lock_last_ts) <= AF_COAST_AF_HOLD_MS;
+}
+
+static inline void af_clear_stock_hw_face_ch1_from(uint32_t start_slot) {
+    for (uint32_t i = start_slot; i < 15u; ++i) {
         *(volatile uint8_t *)(uintptr_t)(AF_FACE_CH1_BASE_VA + i * 24u + 0x14u) = 0u;
     }
+}
+
+static inline void af_clear_stock_hw_face_ch1(void) {
+    af_clear_stock_hw_face_ch1_from(0u);
+}
+
+/* Publish locked AI subject into stock Subject/Face AE priority metering channels
+ * (disassembly-verified: 0x066F9D04 Ch1 slot0, 0x066FA6D0 AE fine box, 0x067513FE AE metering buffer). */
+static void af_inject_subject_ae(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2,
+                                 uint16_t rw, uint16_t rh) {
+    uint32_t cx = (x1 + x2) >> 1;
+    uint32_t cy = (y1 + y2) >> 1;
+    uint32_t bw = (x2 > x1) ? (x2 - x1) : 16u;
+    uint32_t bh = (y2 > y1) ? (y2 - y1) : 16u;
+    uint32_t sz = (bw < bh) ? bw : bh;
+    if (sz < 16u) sz = 16u;
+    if (sz > 65535u) sz = 65535u;
+
+    /* 1) Ch1 slot 0 (0x090C64C4): primary subject center + size + status=2; clear slots 1..14 */
+    volatile uint32_t *ch1_u32 = (volatile uint32_t *)(uintptr_t)AF_FACE_CH1_BASE_VA;
+    ch1_u32[0] = cx;
+    ch1_u32[1] = cy;
+    *(volatile uint16_t *)(uintptr_t)(AF_FACE_CH1_BASE_VA + 0x08u) = (uint16_t)sz;
+    *(volatile uint16_t *)(uintptr_t)(AF_FACE_CH1_BASE_VA + 0x0Cu) = 0u;
+    *(volatile uint8_t  *)(uintptr_t)(AF_FACE_CH1_BASE_VA + 0x14u) = 2u;
+    af_clear_stock_hw_face_ch1_from(1u);
+
+    /* 2) AE subject fine box (0x090C7970..0x090C7980) + shared AE active flags (0x090C7990..98) */
+    volatile uint32_t *ae_box = (volatile uint32_t *)(uintptr_t)AF_AE_SUBJ_BOX_VA;
+    ae_box[0] = x1;
+    ae_box[1] = y1;
+    ae_box[2] = x2;
+    ae_box[3] = y2;
+    *(volatile uint8_t  *)(uintptr_t)AF_AE_SUBJ_TYPE_VA = 3u; /* fine subject box active */
+    *(volatile uint8_t  *)(uintptr_t)AF_AE_SUBJ_EN_VA   = 1u;
+    *(volatile uint8_t  *)(uintptr_t)AF_AE_SUBJ_MODE_VA = 2u; /* 1..3 sets AE flag [0x08C432F0+0x2E]=1 */
+    *(volatile uint16_t *)(uintptr_t)AF_AE_SUBJ_REFW_VA = rw;
+    *(volatile uint16_t *)(uintptr_t)AF_AE_SUBJ_REFH_VA = rh;
+
+    /* 3) AE metering face/subject table @ 0x090C714C (read every frame by 0x067513FE into AE [r4+0x9F0..A77]) */
+    volatile uint32_t *b1 = (volatile uint32_t *)(uintptr_t)AF_HW_FACE_BUF1_VA;
+    for (uint32_t i = 4u; i < (0xF0u / 4u); ++i) b1[i] = 0u; /* clear slots 1..14 only */
+    *(volatile uint16_t *)(uintptr_t)(AF_HW_FACE_BUF1_VA + 0x00u) = (uint16_t)cx;
+    *(volatile uint16_t *)(uintptr_t)(AF_HW_FACE_BUF1_VA + 0x02u) = (uint16_t)cy;
+    *(volatile uint16_t *)(uintptr_t)(AF_HW_FACE_BUF1_VA + 0x04u) = (uint16_t)sz;
+    *(volatile uint16_t *)(uintptr_t)(AF_HW_FACE_BUF1_VA + 0x06u) = 0u;
+    *(volatile uint32_t *)(uintptr_t)(AF_HW_FACE_BUF1_VA + 0x08u) = 0u;
+    *(volatile uint16_t *)(uintptr_t)(AF_HW_FACE_BUF1_VA + 0x0Cu) = 100u;
+    *(volatile uint8_t  *)(uintptr_t)(AF_HW_FACE_BUF1_VA + 0x0Eu) = 0u;
+    *(volatile uint8_t  *)(uintptr_t)(AF_HW_FACE_BUF1_VA + 0x0Fu) = 1u; /* valid */
+    *(volatile uint8_t  *)(uintptr_t)AF_AE_FACE_CNT_VA  = 1u;
+    *(volatile uint32_t *)(uintptr_t)AF_AE_FACE_REFW_VA = (uint32_t)rw;
+    *(volatile uint32_t *)(uintptr_t)AF_AE_FACE_REFH_VA = (uint32_t)rh;
+    __asm__ volatile("dmb sy" ::: "memory");
+}
+
+static inline void af_clear_subject_ae_flags(void) {
+    *(volatile uint8_t *)(uintptr_t)AF_AE_SUBJ_TYPE_VA = 0u;
+    *(volatile uint8_t *)(uintptr_t)AF_AE_SUBJ_EN_VA   = 0u;
+    *(volatile uint8_t *)(uintptr_t)AF_AE_SUBJ_MODE_VA = 0u;
+    *(volatile uint8_t *)(uintptr_t)AF_AE_FACE_CNT_VA  = 0u;
+}
+
+/* Both the DSP callback and the post-builder must publish in firmware coordinates (AF + Subject AE). */
+static int af_inject_primary(void) {
+    if (!af_has_target()) return 0;
+    uint16_t iw = (g_live_img_w >= 128u && g_live_img_w <= 1920u) ? g_live_img_w : 384u;
+    uint16_t ih = (g_live_img_h >= 96u  && g_live_img_h <= 1280u) ? g_live_img_h : 256u;
+    uint16_t rw = *(const volatile uint16_t *)(uintptr_t)AF_CDNN_REF_W_VA;
+    uint16_t rh = *(const volatile uint16_t *)(uintptr_t)AF_CDNN_REF_H_VA;
+    if (!rw && !rh) { rw = iw; rh = ih; }
+    if (rw < 128u || rw > 4096u || rh < 96u || rh > 4096u ||
+        g_lock_sm_x1 >= g_lock_sm_x2 || g_lock_sm_y1 >= g_lock_sm_y2 ||
+        g_lock_sm_x2 > iw || g_lock_sm_y2 > ih) return 0;
+    uint32_t x1 = ((uint32_t)g_lock_sm_x1 * (uint32_t)rw) / (uint32_t)iw;
+    uint32_t y1 = ((uint32_t)g_lock_sm_y1 * (uint32_t)rh) / (uint32_t)ih;
+    uint32_t x2 = ((uint32_t)g_lock_sm_x2 * (uint32_t)rw) / (uint32_t)iw;
+    uint32_t y2 = ((uint32_t)g_lock_sm_y2 * (uint32_t)rh) / (uint32_t)ih;
+    if (x2 <= x1) x2 = x1 + 4u;
+    if (y2 <= y1) y2 = y1 + 4u;
+    if (x2 > rw) x2 = rw;
+    if (y2 > rh) y2 = rh;
+
+    af_write_cdnn_af_box(x1, y1, x2, y2, g_lock_cls, 2u);
+    af_inject_subject_ae(x1, y1, x2, y2, rw, rh);
+    return 1;
 }
 
 static inline void af_clear_stock_hw_face_all(void *raw_buf) {
@@ -1503,6 +1739,7 @@ static inline void af_clear_stock_hw_face_all(void *raw_buf) {
     for (uint32_t i = 0u; i < (0x4DCu / 4u); ++i) b2[i] = 0u;
     *(volatile uint16_t *)(uintptr_t)AF_HW_FACE_OSD_CNT = 0u;
     af_clear_stock_hw_face_ch1();
+    af_clear_subject_ae_flags();
 }
 
 /* Compute deterministic ranking metric for IDLE/challenger selection:
@@ -1590,30 +1827,44 @@ static void af_dsp_out_filter_hook(AfDspOutHdr *hdr) {
         AfDspDet16 *dets = hdr->dets;
         uint16_t iw = (hdr->img_w >= 128u && hdr->img_w <= 1920u) ? hdr->img_w : 384u;
         uint16_t ih = (hdr->img_h >= 96u  && hdr->img_h <= 1280u) ? hdr->img_h : 256u;
+        int allowed = af_focus_allowed() &&
+                      ((!hdr->img_w && !hdr->img_h) || (iw == hdr->img_w && ih == hdr->img_h));
+        if (iw != g_live_img_w || ih != g_live_img_h || !allowed) {
+            g_lock_state = AF_LOCK_IDLE;
+            g_lock_af_valid = g_lock_user = g_sel_active = g_bt_active = 0u;
+            g_bt_coast = g_chal_streak = g_acq_streak = g_ai_snap_cnt = 0u;
+            if (!allowed) {
+                af_live_bus()->box_cnt = 0u;
+                af_live_bus()->mode_state = 0u;
+                ((void (*)(AfDspOutHdr *))(uintptr_t)(AF_DSP_OUT_TGT | 1u))(hdr);
+                return;
+            }
+        }
         g_live_img_w = iw;
         g_live_img_h = ih;
 
-        /* Dual confidence thresholds (always active for custom AI models; tunable via optional AFTUNE.S5P):
-         *   Low/Sensitive: T_enter=0.35 (0x3EB33333), T_keep=0.25 (0x3E800000)
-         *   Standard(Def): T_enter=0.45 (0x3EE66666), T_keep=0.33 (0x3EA8F5C3)
-         *   High/Strict:   T_enter=0.55 (0x3F0CCCCD), T_keep=0.42 (0x3ED70A3D) */
-        uint32_t t_enter_f32 = 0x3EE66666u; /* 0.45f */
-        uint32_t t_keep_f32  = 0x3EA8F5C3u; /* 0.33f */
+        /* Strict dual confidence thresholds (always active for custom AI models; tunable via AFTUNE.S5P):
+         *   Low/Sensitive: T_enter=0.50 (0x3F000000), T_keep=0.38 (0x3EC28F5C)
+         *   Standard(Def): T_enter=0.62 (0x3F1EB852), T_keep=0.48 (0x3EF5C28F) — cuts clutter by >55%
+         *   High/Strict:   T_enter=0.72 (0x3F3851EC), T_keep=0.56 (0x3F0F5C29) */
+        uint32_t t_enter_f32 = 0x3F1EB852u; /* 0.62f */
+        uint32_t t_keep_f32  = 0x3EF5C28Fu; /* 0.48f */
         if (g_af_api && g_af_api->ext_state) {
             const volatile S5V12ExtState *ex = (const volatile S5V12ExtState *)g_af_api->ext_state;
             if (ex->magic == S5_V12_EXT_MAGIC && ex->af_tune_active) {
-                static const uint32_t k_ent[3]  = { 0x3EB33333u, 0x3EE66666u, 0x3F0CCCCDu };
-                static const uint32_t k_keep[3] = { 0x3E800000u, 0x3EA8F5C3u, 0x3ED70A3Du };
+                static const uint32_t k_ent[3]  = { 0x3F000000u, 0x3F1EB852u, 0x3F3851ECu };
+                static const uint32_t k_keep[3] = { 0x3EC28F5Cu, 0x3EF5C28Fu, 0x3F0F5C29u };
                 uint8_t cl = (ex->af_tune_conf_lvl <= 2u) ? ex->af_tune_conf_lvl : 1u;
                 t_enter_f32 = k_ent[cl];
                 t_keep_f32  = k_keep[cl];
             }
         }
-        uint8_t t_enter_u8 = af_f32_to_conf_u8(t_enter_f32);
 
-        /* 1. Filter by category mask, minimum keep threshold & box geometry sanity + compact each group */
+        /* 1. Filter by category mask, minimum keep threshold & strict geometry sanity + compact each group */
         if (g_af_cdnn_prof > 0u) {
             uint32_t g2_cnt = 0u;
+            uint32_t max_bw = ((uint32_t)iw * 95u) / 100u;
+            uint32_t max_bh = ((uint32_t)ih * 95u) / 100u;
             for (uint32_t g = 0u; g < 4u; ++g) {
                 AfDspDet16 *grp = &dets[g * 10u];
                 uint32_t w = 0u;
@@ -1622,10 +1873,11 @@ static void af_dsp_out_filter_hook(AfDspOutHdr *hdr) {
                     uint32_t sc = grp[i].score_f32;
                     uint32_t bw = (grp[i].x2 > grp[i].x1) ? (uint32_t)(grp[i].x2 - grp[i].x1) : 0u;
                     uint32_t bh = (grp[i].y2 > grp[i].y1) ? (uint32_t)(grp[i].y2 - grp[i].y1) : 0u;
-                    /* Reject invalid, masked, low-confidence (< T_keep), tiny (< 8x8), or extreme-aspect (> 8:1) boxes */
+                    /* Reject invalid, masked, low-conf (< T_keep), tiny (<10x10), extreme-aspect (>6:1), or full-frame false boxes */
                     if (cid >= 1u && cid <= 6u && ((mask >> (cid - 1u)) & 1u) != 0u &&
-                        sc < 0x7F800000u && sc >= t_keep_f32 &&
-                        bw >= 8u && bh >= 8u && bw <= bh * 8u && bh <= bw * 8u) {
+                        sc <= 0x3F800000u && sc >= t_keep_f32 && grp[i].x2 <= iw && grp[i].y2 <= ih &&
+                        bw >= 10u && bh >= 10u && bw <= bh * 6u && bh <= bw * 6u &&
+                        !(bw >= max_bw && bh >= max_bh)) {
                         if (w != i) af_copy_det(&grp[w], &grp[i]);
                         w++;
                     }
@@ -1670,15 +1922,15 @@ static void af_dsp_out_filter_hook(AfDspOutHdr *hdr) {
         }
 
         /* 2. Collect all surviving >= T_keep candidates (tracking which also pass T_enter) */
-        S5AfLiveBox cands[S5_AF_MAX_BOXES];
-        uint32_t    cand_f32[S5_AF_MAX_BOXES];
-        uint8_t     cand_grp[S5_AF_MAX_BOXES];
-        uint8_t     cand_idx[S5_AF_MAX_BOXES];
+        S5AfLiveBox cands[AF_DSP_CAPACITY];
+        uint32_t    cand_f32[AF_DSP_CAPACITY];
+        uint8_t     cand_idx[AF_DSP_CAPACITY];
         uint8_t     ccnt = 0u;
-        for (uint32_t g = 0u; g < 4u && ccnt < S5_AF_MAX_BOXES; ++g) {
+        for (uint32_t g = 0u; g < 4u && ccnt < AF_DSP_CAPACITY; ++g) {
             AfDspDet16 *grp = &dets[g * 10u];
-            for (uint32_t i = 0u; i < 10u && ccnt < S5_AF_MAX_BOXES; ++i) {
-                if (grp[i].class_id == 0u || grp[i].x2 <= grp[i].x1 || grp[i].y2 <= grp[i].y1) continue;
+            for (uint32_t i = 0u; i < 10u && ccnt < AF_DSP_CAPACITY; ++i) {
+                if (grp[i].class_id == 0u || grp[i].class_id > 6u || grp[i].score_f32 > 0x3F800000u ||
+                    grp[i].x2 > iw || grp[i].y2 > ih || grp[i].x2 <= grp[i].x1 || grp[i].y2 <= grp[i].y1) continue;
                 cands[ccnt].x1       = grp[i].x1;
                 cands[ccnt].y1       = grp[i].y1;
                 cands[ccnt].x2       = grp[i].x2;
@@ -1688,15 +1940,64 @@ static void af_dsp_out_filter_hook(AfDspOutHdr *hdr) {
                 cands[ccnt].flags    = 0u;
                 cands[ccnt].conf_u8  = af_f32_to_conf_u8(grp[i].score_f32);
                 cand_f32[ccnt]       = grp[i].score_f32;
-                cand_grp[ccnt]       = (uint8_t)g;
                 cand_idx[ccnt]       = (uint8_t)i;
                 ccnt++;
             }
         }
 
+        /* 2b. Sort candidates by confidence descending & run same-class NMS (IoU >= 0.45) to kill duplicate boxes! */
+        if (g_af_cdnn_prof > 0u && ccnt > 1u) {
+            for (uint32_t i = 1u; i < ccnt; ++i) {
+                S5AfLiveBox kb = cands[i];
+                uint32_t kf = cand_f32[i];
+                uint8_t  ki = cand_idx[i];
+                uint32_t j = i;
+                while (j > 0u && cand_f32[j - 1u] < kf) {
+                    cands[j]    = cands[j - 1u];
+                    cand_f32[j] = cand_f32[j - 1u];
+                    cand_idx[j] = cand_idx[j - 1u];
+                    j--;
+                }
+                cands[j]    = kb;
+                cand_f32[j] = kf;
+                cand_idx[j] = ki;
+            }
+            uint8_t nms_cnt = 0u;
+            for (uint32_t i = 0u; i < ccnt; ++i) {
+                int dup = 0;
+                for (uint32_t j = 0u; j < nms_cnt; ++j) {
+                    if (cands[i].class_id == cands[j].class_id ||
+                        (cands[i].group_id == cands[j].group_id && g_loaded_pack_idx != 5u)) {
+                        uint32_t ov = af_iou_q8(cands[i].x1, cands[i].y1, cands[i].x2, cands[i].y2,
+                                                cands[j].x1, cands[j].y1, cands[j].x2, cands[j].y2);
+                        if (ov >= AF_NMS_IOU_Q8) { dup = 1; break; }
+                    }
+                }
+                if (dup) {
+                    /* Strip suppressed duplicate directly from dets[] so stock OSD never draws it either! */
+                    uint32_t dg = cands[i].group_id;
+                    uint32_t di = cand_idx[i];
+                    if (dg < 4u && di < 10u) {
+                        dets[dg * 10u + di].class_id = 0u;
+                        dets[dg * 10u + di].score_f32 = 0u;
+                        dets[dg * 10u + di].x1 = 0u; dets[dg * 10u + di].y1 = 0u;
+                        dets[dg * 10u + di].x2 = 0u; dets[dg * 10u + di].y2 = 0u;
+                    }
+                } else {
+                    if (nms_cnt != i) {
+                        cands[nms_cnt]    = cands[i];
+                        cand_f32[nms_cnt] = cand_f32[i];
+                        cand_idx[nms_cnt] = cand_idx[i];
+                    }
+                    nms_cnt++;
+                }
+            }
+            ccnt = nms_cnt;
+        }
+
         /* Publish only >= T_enter candidates to g_ai_snap for touchscreen hit-testing before tap consume */
         uint8_t scnt = 0u;
-        for (uint32_t i = 0u; i < ccnt && scnt < S5_AF_MAX_BOXES; ++i) {
+        for (uint32_t i = 0u; i < ccnt && scnt < AF_DSP_CAPACITY; ++i) {
             if (g_af_cdnn_prof == 0u || cand_f32[i] >= t_enter_f32) {
                 g_ai_snap[scnt++] = cands[i];
             }
@@ -1710,6 +2011,12 @@ static void af_dsp_out_filter_hook(AfDspOutHdr *hdr) {
         uint32_t now = *(const volatile uint32_t *)(uintptr_t)AF_TIMER_1KHZ_VA;
 
         /* 4A. Arbitrary Tap-to-Track active -> inject tracked object box into Group 2 slot 0 + AF_CDNN_BOX_VA! */
+        if (g_trk_active && (g_trk_coast > AF_COAST_AF_HOLD_FR ||
+            (uint32_t)(now - g_lock_last_ts) > AF_COAST_AF_HOLD_MS)) {
+            g_lock_af_valid = 0u;
+            ((void (*)(AfDspOutHdr *))(uintptr_t)(AF_DSP_OUT_TGT | 1u))(hdr);
+            return;
+        }
         if (g_trk_active) {
             int32_t tiw = (g_trk_iw > 0) ? g_trk_iw : (int32_t)iw;
             int32_t tih = (g_trk_ih > 0) ? g_trk_ih : (int32_t)ih;
@@ -1736,7 +2043,7 @@ static void af_dsp_out_filter_hook(AfDspOutHdr *hdr) {
             g_lock_sm_x2 = (uint16_t)x2; g_lock_sm_y2 = (uint16_t)y2;
             g_lock_cls = 3u;
             g_lock_af_valid = 1u;
-            af_write_cdnn_af_box((uint32_t)x1, (uint32_t)y1, (uint32_t)x2, (uint32_t)y2, 3u, 2u);
+            af_inject_primary();
 
             bus->magic      = S5_AF_LIVE_MAGIC;
             bus->img_w      = iw;
@@ -1783,7 +2090,7 @@ static void af_dsp_out_filter_hook(AfDspOutHdr *hdr) {
             /* Tight physics-based association gate: prevents grabbing a distant bystander during COAST! */
             uint32_t base_dim = (uint32_t)(pw > ph ? pw : ph);
             uint32_t max_act  = (uint32_t)iw / 3u;
-            uint32_t max_cst  = ((uint32_t)iw * 2u) / 5u;
+            uint32_t max_cst  = ((uint32_t)iw * 9u) / 20u; /* 45% width for quick re-entry recapture */
             uint32_t gate = (g_lock_state == AF_LOCK_COAST)
                             ? ((base_dim * 9u) / 8u + 28u)
                             : ((base_dim * 3u) / 4u + 24u);
@@ -1792,37 +2099,50 @@ static void af_dsp_out_filter_hook(AfDspOutHdr *hdr) {
 
             int32_t match_i = -1;
             uint32_t best_m = 0u;
-            /* ByteTrack 2-stage association: Stage 0 = high conf (>= T_enter), Stage 1 = recovery [T_keep, T_enter) */
-            for (int stage = 0; stage < 2 && match_i < 0; ++stage) {
-                for (uint32_t i = 0u; i < ccnt; ++i) {
-                    int is_hi = (g_af_cdnn_prof == 0u || cand_f32[i] >= t_enter_f32);
-                    if (stage == 0 && !is_hi) continue;
-                    if (stage == 1 && is_hi)  continue;
-                    int32_t cx = ((int32_t)cands[i].x1 + (int32_t)cands[i].x2) >> 1;
-                    int32_t cy = ((int32_t)cands[i].y1 + (int32_t)cands[i].y2) >> 1;
-                    uint32_t cw = (uint32_t)(cands[i].x2 - cands[i].x1);
-                    uint32_t ch = (uint32_t)(cands[i].y2 - cands[i].y1);
-                    uint32_t d = af_abs32(cx - pred_cx) + af_abs32(cy - pred_cy);
-                    uint32_t iou = af_iou_q8(px1, py1, px2, py2,
-                                             cands[i].x1, cands[i].y1, cands[i].x2, cands[i].y2);
-                    int same_cls = (cands[i].class_id == g_lock_cls);
-                    /* During coasting require same class (or overlap) AND consistent scale to avoid wrong subject grab */
-                    if (g_lock_state == AF_LOCK_COAST) {
-                        if (!same_cls && iou < 48u) continue;
-                        if (iou == 0u && (cw * 5u < (uint32_t)pw * 2u || cw * 2u > (uint32_t)pw * 5u ||
-                                          ch * 5u < (uint32_t)ph * 2u || ch * 2u > (uint32_t)ph * 5u)) continue;
-                    }
-                    if (d <= gate || iou >= 32u) {
-                        uint32_t sc = iou * 3u + ((d < gate) ? (gate - d) : 0u) + (same_cls ? 96u : 0u);
-                        if (sc > best_m) { best_m = sc; match_i = (int32_t)i; }
-                    }
+            /* A weak overlapping match can beat a confident bystander. */
+            int32_t eye = -1;
+            uint32_t eye_rank = 0u;
+            for (uint32_t i = 0u; i < ccnt; ++i) {
+                int is_hi = (g_af_cdnn_prof == 0u || cand_f32[i] >= t_enter_f32);
+                int32_t cx = ((int32_t)cands[i].x1 + (int32_t)cands[i].x2) >> 1;
+                int32_t cy = ((int32_t)cands[i].y1 + (int32_t)cands[i].y2) >> 1;
+                uint32_t cw = (uint32_t)(cands[i].x2 - cands[i].x1);
+                uint32_t ch = (uint32_t)(cands[i].y2 - cands[i].y1);
+                uint32_t d = af_abs32(cx - pred_cx) + af_abs32(cy - pred_cy);
+                if (d > gate && (px2 <= cands[i].x1 || py2 <= cands[i].y1 ||
+                                 px1 >= cands[i].x2 || py1 >= cands[i].y2)) continue;
+                uint32_t iou = af_iou_q8(px1, py1, px2, py2,
+                                         cands[i].x1, cands[i].y1, cands[i].x2, cands[i].y2);
+                int same_cls = (cands[i].class_id == g_lock_cls);
+                /* Upgrade a face to an eye inside that same face. A stronger
+                 * eye elsewhere in the scene must not steal this promotion. */
+                if (g_loaded_pack_idx == 5u && g_lock_cls == 2u && is_hi &&
+                    (cands[i].class_id == 4u || cands[i].class_id == 6u) &&
+                    cands[i].x1 >= px1 && cands[i].x2 <= px2 &&
+                    cands[i].y1 >= py1 && cands[i].y2 <= py2) {
+                    uint32_t rank = af_cand_rank_score(cands[i].class_id, cands[i].conf_u8);
+                    if (rank > eye_rank) { eye_rank = rank; eye = (int32_t)i; }
+                }
+                /* During coasting require same class (or overlap) AND consistent scale to avoid wrong subject grab */
+                if (!same_cls && iou < 48u) continue;
+                if (g_lock_state == AF_LOCK_COAST) {
+                    if (iou == 0u && (cw * 5u < (uint32_t)pw * 2u || cw * 2u > (uint32_t)pw * 5u ||
+                                      ch * 5u < (uint32_t)ph * 2u || ch * 2u > (uint32_t)ph * 5u)) continue;
+                }
+                if (d <= gate || iou >= 32u) {
+                    uint32_t sc = iou * 3u + ((d < gate) ? (gate - d) : 0u) + (same_cls ? 96u : 0u);
+                    if (is_hi) sc += 64u;
+                    else if (!same_cls || iou < 32u) continue;
+                    if (sc > best_m) { best_m = sc; match_i = (int32_t)i; }
                 }
             }
+            if (eye >= 0) match_i = eye;
 
             if (match_i >= 0) {
                 /* Matched locked subject! Check if a MUCH stronger auto challenger deserves a steady switch */
                 int do_switch = 0;
-                if (!g_lock_user && top_ci >= 0 && top_ci != match_i &&
+                if (eye < 0 && !g_lock_user && !*(const volatile uint32_t *)(uintptr_t)AF_HALF_SHUTTER_VA &&
+                    top_ci >= 0 && top_ci != match_i &&
                     cands[top_ci].conf_u8 >= (uint16_t)cands[match_i].conf_u8 + AF_SWITCH_MARGIN_U8 &&
                     af_cand_rank_score(cands[top_ci].class_id, cands[top_ci].conf_u8) >
                     af_cand_rank_score(cands[match_i].class_id, cands[match_i].conf_u8)) {
@@ -1846,7 +2166,7 @@ static void af_dsp_out_filter_hook(AfDspOutHdr *hdr) {
                 chosen_ci = do_switch ? top_ci : match_i;
                 af_lock_update_one_euro(cands[chosen_ci].x1, cands[chosen_ci].y1,
                                         cands[chosen_ci].x2, cands[chosen_ci].y2,
-                                        (int32_t)iw, (int32_t)ih, do_switch ? 1 : 0);
+                                        (int32_t)iw, (int32_t)ih, (do_switch || eye >= 0) ? 1 : 0);
                 g_lock_state   = AF_LOCK_ACTIVE;
                 g_lock_cls     = cands[chosen_ci].class_id;
                 g_lock_grp     = cands[chosen_ci].group_id;
@@ -1897,27 +2217,48 @@ static void af_dsp_out_filter_hook(AfDspOutHdr *hdr) {
             }
         }
 
-        if (g_lock_state == AF_LOCK_IDLE && top_ci >= 0) {
-            /* Fresh lock: pick highest-confidence (or eye-ranked in HUMAN_EYE) subject */
-            chosen_ci = top_ci;
-            af_lock_update_one_euro(cands[chosen_ci].x1, cands[chosen_ci].y1,
-                                    cands[chosen_ci].x2, cands[chosen_ci].y2,
-                                    (int32_t)iw, (int32_t)ih, 1);
-            g_lock_state   = AF_LOCK_ACTIVE;
-            g_lock_user    = 0u;
-            g_lock_cls     = cands[chosen_ci].class_id;
-            g_lock_grp     = cands[chosen_ci].group_id;
-            g_lock_conf_u8 = cands[chosen_ci].conf_u8;
-            g_lock_last_ts = now;
-            g_bt_cls       = g_lock_cls;
-            g_bt_coast     = 0u;
-            g_chal_streak  = 0u;
+        if (g_af_cdnn_prof && g_lock_state == AF_LOCK_IDLE) {
+            if (top_ci >= 0) {
+                /* High-confidence (>= 0.78f) locks immediately in 1 frame;
+                 * moderate (T_enter..0.78f) requires 2 consecutive nearby frames to eliminate 1-frame false alarms! */
+                int confirmed = (cand_f32[top_ci] >= AF_ACQ_INSTANT_F32);
+                if (!confirmed) {
+                    uint16_t acx = (uint16_t)(((uint32_t)cands[top_ci].x1 + (uint32_t)cands[top_ci].x2) >> 1);
+                    uint16_t acy = (uint16_t)(((uint32_t)cands[top_ci].y1 + (uint32_t)cands[top_ci].y2) >> 1);
+                    if (g_acq_streak > 0u && cands[top_ci].class_id == g_acq_cls &&
+                        af_abs32((int32_t)acx - (int32_t)g_acq_cx) + af_abs32((int32_t)acy - (int32_t)g_acq_cy) <= 96u) {
+                        g_acq_streak++;
+                    } else {
+                        g_acq_streak = 1u;
+                    }
+                    g_acq_cx = acx; g_acq_cy = acy; g_acq_cls = cands[top_ci].class_id;
+                    confirmed = (g_acq_streak >= 2u);
+                }
+                if (confirmed) {
+                    chosen_ci = top_ci;
+                    af_lock_update_one_euro(cands[chosen_ci].x1, cands[chosen_ci].y1,
+                                            cands[chosen_ci].x2, cands[chosen_ci].y2,
+                                            (int32_t)iw, (int32_t)ih, 1);
+                    g_lock_state   = AF_LOCK_ACTIVE;
+                    g_lock_user    = 0u;
+                    g_lock_cls     = cands[chosen_ci].class_id;
+                    g_lock_grp     = cands[chosen_ci].group_id;
+                    g_lock_conf_u8 = cands[chosen_ci].conf_u8;
+                    g_lock_last_ts = now;
+                    g_bt_cls       = g_lock_cls;
+                    g_bt_coast     = 0u;
+                    g_chal_streak  = 0u;
+                    g_acq_streak   = 0u;
+                }
+            } else {
+                g_acq_streak = 0u;
+            }
         }
 
         /* 4C. Feed smoothed primary target into dets[] (slot 0 of target group, score >= 0.90f to clear 0x06303F44!)
          * and mirror into 0x090C663C (+0x11 = 2 LOCKED) so stock AF engine & DFD genuinely focus on it! */
         if (chosen_ci >= 0) {
-            uint32_t mg = cand_grp[chosen_ci];
+            uint32_t mg = cands[chosen_ci].group_id;
             uint32_t mi = cand_idx[chosen_ci];
             /* If user tapped a specific subject, clear competing dets so stock tracker exclusively focuses it */
             if (g_lock_user) {
@@ -1940,15 +2281,18 @@ static void af_dsp_out_filter_hook(AfDspOutHdr *hdr) {
                 picked.x1 = g_lock_sm_x1; picked.y1 = g_lock_sm_y1;
                 picked.x2 = g_lock_sm_x2; picked.y2 = g_lock_sm_y2;
                 if (picked.score_f32 < 0x3F733333u) picked.score_f32 = 0x3F733333u; /* >= 0.95f guaranteed #1 in 0x06702382 */
-                /* Demote non-primary candidates to 0.65f (< 0.70 lock gate, > 0.50 secondary display) and drop < T_enter */
+                /* Keep ONLY high-conf (>= T_enter, max 3 secondary) in dets[] so native OSD stays clean */
                 if (g_af_cdnn_prof > 0u) {
+                    uint32_t sec_kept = 0u;
                     for (uint32_t k = 0u; k < 40u; ++k) {
                         if (dets[k].class_id == 0u) continue;
-                        if (dets[k].score_f32 < t_enter_f32) {
+                        if (k == mg * 10u + mi) continue;
+                        if (dets[k].score_f32 < t_enter_f32 || sec_kept >= 3u) {
                             dets[k].class_id = 0u; dets[k].score_f32 = 0u;
                             dets[k].x1 = 0u; dets[k].y1 = 0u; dets[k].x2 = 0u; dets[k].y2 = 0u;
-                        } else if (dets[k].score_f32 > 0x3F266666u) {
-                            dets[k].score_f32 = 0x3F266666u; /* 0.65f secondary */
+                        } else {
+                            if (dets[k].score_f32 > 0x3F266666u) dets[k].score_f32 = 0x3F266666u; /* 0.65f secondary */
+                            sec_kept++;
                         }
                     }
                 }
@@ -1971,7 +2315,7 @@ static void af_dsp_out_filter_hook(AfDspOutHdr *hdr) {
                 }
             }
             g_lock_af_valid = 1u;
-            af_write_cdnn_af_box(g_lock_sm_x1, g_lock_sm_y1, g_lock_sm_x2, g_lock_sm_y2, g_lock_cls, 2u);
+            af_inject_primary();
         } else if (is_coasting) {
             /* Brief occlusion coasting: feed memory box for first 350ms to prevent background hunting! */
             uint32_t elapsed = (uint32_t)(now - g_lock_last_ts);
@@ -1990,14 +2334,23 @@ static void af_dsp_out_filter_hook(AfDspOutHdr *hdr) {
                 dets[cg * 10u].y2        = g_lock_sm_y2;
                 dets[cg * 10u].score_f32 = 0x3F666666u; /* 0.90f */
                 g_lock_af_valid = 1u;
-                af_write_cdnn_af_box(g_lock_sm_x1, g_lock_sm_y1, g_lock_sm_x2, g_lock_sm_y2, g_lock_cls, 2u);
+                af_inject_primary();
             } else {
                 g_lock_af_valid = 0u;
-                *(volatile uint8_t *)(uintptr_t)AF_CDNN_BOX_STAT_VA = 0u;
+                if (g_af_cdnn_prof) *(volatile uint8_t *)(uintptr_t)AF_CDNN_BOX_STAT_VA = 0u;
             }
         } else {
             g_lock_af_valid = 0u;
-            *(volatile uint8_t *)(uintptr_t)AF_CDNN_BOX_STAT_VA = 0u;
+            if (g_af_cdnn_prof) {
+                /* No confirmed high-confidence subject -> clear dets[], AF box & Subject AE completely! */
+                for (uint32_t k = 0u; k < 40u; ++k) {
+                    dets[k].class_id = 0u;
+                    dets[k].x1 = 0u; dets[k].y1 = 0u; dets[k].x2 = 0u; dets[k].y2 = 0u;
+                    dets[k].score_f32 = 0u;
+                }
+                *(volatile uint8_t *)(uintptr_t)AF_CDNN_BOX_STAT_VA = 0u;
+                af_clear_subject_ae_flags();
+            }
         }
 
         /* 4D. Publish clean, filtered boxes to S5AfLiveBus for LiveView OSD (LOW-CONF NEVER SHOWN!) */
@@ -2014,7 +2367,16 @@ static void af_dsp_out_filter_hook(AfDspOutHdr *hdr) {
             bus->boxes[0].conf_u8  = g_lock_conf_u8;
             out_cnt = 1u;
         }
-        for (uint32_t i = 0u; i < ccnt && out_cnt < S5_AF_MAX_BOXES; ++i) {
+        uint8_t disp_cap = (g_af_cdnn_prof > 0u) ? AF_DISP_MAX_BOXES : S5_AF_MAX_BOXES;
+        /* When custom AI is IDLE (waiting for 2-frame confirmation or no high-conf target), show ZERO clutter! */
+        if (g_af_cdnn_prof == 0u || chosen_ci >= 0 || is_coasting)
+        for (uint32_t pos = 0u; pos < ccnt && out_cnt < disp_cap; ++pos) {
+            /* Reserve the first overlay slot for the lock, even in a crowded scene. */
+            uint32_t i = pos;
+            if (chosen_ci >= 0) {
+                if (!pos) i = (uint32_t)chosen_ci;
+                else if (pos == (uint32_t)chosen_ci) i = 0u;
+            }
             int is_active = ((int32_t)i == chosen_ci);
             /* Strict confidence filter for display: only show >= T_enter OR currently locked subject! */
             if (!is_active && g_af_cdnn_prof > 0u && cand_f32[i] < t_enter_f32) continue;
@@ -2037,7 +2399,6 @@ static void af_dsp_out_filter_hook(AfDspOutHdr *hdr) {
         bus->box_cnt    = out_cnt;
         bus->last_ts_ms = now;
         bus->seq++;
-        (void)t_enter_u8;
     }
     ((void (*)(AfDspOutHdr *))(uintptr_t)(AF_DSP_OUT_TGT | 1u))(hdr);
 }
@@ -2048,6 +2409,8 @@ static void af_dsp_out_filter_hook(AfDspOutHdr *hdr) {
 static uint32_t af_hw_face_fetch_hook(void *raw_buf, void *dim_out, uint32_t r2, uint32_t r3) {
     if (g_af_cdnn_prof > 0u) {
         af_clear_stock_hw_face_all(raw_buf);
+        /* Immediately re-publish locked AI subject into AE metering channels so AE never sees a blank gap */
+        (void)af_inject_primary();
         g_af_hwface_blk++;
         return 1u; /* Non-zero -> 0x067027E4 bne 0x067028E4 skips stock HW face copy & OSD */
     }
@@ -2066,60 +2429,35 @@ static uint32_t af_pipe2_submit_hook(uint32_t r0, uint32_t r1, uint32_t r2, uint
 
 /* Hook 6c (0x06702BA0 -> 0x06702382):
  * ALWAYS invoke 0x06702382 so our CEVA-XM4 AI boxes enter 0x090C74C4 and drive real AF,
- * and clear stock hardware ISP face buffers so they never interfere with our custom AI model. */
+ * and replace stock hardware ISP face buffers with our locked AI subject for Subject AE priority. */
 static void af_hw_face_guard_hook(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
     ((void (*)(uint32_t, uint32_t, uint32_t, uint32_t))(uintptr_t)(AF_HW_FACE_TGT | 1u))(r0, r1, r2, r3);
     if (g_af_cdnn_prof > 0u) {
         af_clear_stock_hw_face_all(0);
+        (void)af_inject_primary();
         g_af_hits++;
     }
 }
 
-/* Hook 6i (0x06702CBE -> 0x066F9BE0): Focus-Window Builder Post-Hook!
- * Stock 0x066F9BE0 rewrites 0x090C663C..0x090C6677 every frame. Running right AFTER 0x066F9BE0
- * guarantees our smoothed locked AI target is written in exact 0x090C6678/7A reference coordinates
- * with +0x11 = 2 (LOCKED) so 0x0661DD3E/DE0E -> 0x06616A5C -> 49-zone DFD focuses directly on our AI subject! */
+/* Hook 6i (0x06702CBE -> 0x066F9BE0): Focus-Window Builder Post-Hook (AF + Subject AE)!
+ * Stock 0x066F9BE0 rewrites 0x090C663C..0x090C6677 & AE subject channels every frame.
+ * Running right AFTER 0x066F9BE0 publishes our locked AI target to BOTH:
+ *  - 0x090C663C (+0x11=2 LOCKED) -> 49-zone DFD focuses directly on our AI subject
+ *  - 0x090C64C4 slot0 + 0x090C7970..98 + 0x090C714C slot0 -> stock multi-zone AE prioritizes exposure on our AI subject! */
 static void af_focus_win_post_hook(uint32_t r0, uint32_t r1) {
     ((void (*)(uint32_t, uint32_t))(uintptr_t)(AF_FOCUS_WIN_TGT | 1u))(r0, r1);
-    if (!g_lock_af_valid) return;
-    if (g_af_cdnn_prof == 0u && !g_trk_active) return;
-    /* Respect MF mode and internal AF pause/busy guards */
-    if (*(const volatile uint8_t *)(uintptr_t)0x08CC1818u == 2u) return;
-    if (*(const volatile uint8_t *)(uintptr_t)0x090C7AA2u != 0u) return;
-    if (*(const volatile uint32_t *)(uintptr_t)(0x090C5D30u + 0x620u) != 0u) return;
-
-    uint16_t iw = (g_live_img_w >= 128u && g_live_img_w <= 1920u) ? g_live_img_w : 384u;
-    uint16_t ih = (g_live_img_h >= 96u  && g_live_img_h <= 1280u) ? g_live_img_h : 256u;
-    uint16_t rw = *(const volatile uint16_t *)(uintptr_t)AF_CDNN_REF_W_VA;
-    uint16_t rh = *(const volatile uint16_t *)(uintptr_t)AF_CDNN_REF_H_VA;
-    if (rw < 128u || rw > 4096u || rh < 96u || rh > 4096u) {
-        rw = iw; rh = ih;
-        *(volatile uint16_t *)(uintptr_t)AF_CDNN_REF_W_VA = rw;
-        *(volatile uint16_t *)(uintptr_t)AF_CDNN_REF_H_VA = rh;
+    if (af_inject_primary()) {
+        g_af_inject_hits++;
+    } else if (g_af_cdnn_prof > 0u) {
+        af_clear_stock_hw_face_ch1();
+        af_clear_subject_ae_flags();
     }
-    uint32_t x1 = ((uint32_t)g_lock_sm_x1 * (uint32_t)rw) / (uint32_t)iw;
-    uint32_t y1 = ((uint32_t)g_lock_sm_y1 * (uint32_t)rh) / (uint32_t)ih;
-    uint32_t x2 = ((uint32_t)g_lock_sm_x2 * (uint32_t)rw) / (uint32_t)iw;
-    uint32_t y2 = ((uint32_t)g_lock_sm_y2 * (uint32_t)rh) / (uint32_t)ih;
-    if (x2 <= x1) x2 = x1 + 4u;
-    if (y2 <= y1) y2 = y1 + 4u;
-    if (x2 > rw) x2 = rw;
-    if (y2 > rh) y2 = rh;
-
-    /* Clear stock Ch1 face priority so it never overrides our custom AI target in 0x090C663C */
-    if (g_af_cdnn_prof > 0u) af_clear_stock_hw_face_ch1();
-    af_write_cdnn_af_box(x1, y1, x2, y2, g_lock_cls, 2u);
-    g_af_inject_hits++;
 }
 
 /* Hook 6j (0x06701836, 0x06701856, 0x0661DDF2 -> 0x064A1AB4):
  * Allow Tracking & 1-Area+/Zone+ modes to consume our locked AI target in 0x090C663C (+0x11==2) too! */
 static uint32_t af_area_subj_en_hook(void) {
-    if ((g_af_cdnn_prof > 0u && g_lock_af_valid) || g_trk_active) {
-        if (*(const volatile uint8_t *)(uintptr_t)0x08CC1818u != 2u) {
-            return 1u;
-        }
-    }
+    if (af_has_target()) return 1u;
     return ((uint32_t (*)(void))(uintptr_t)(AF_AREA_EN_TGT | 1u))();
 }
 
@@ -2133,7 +2471,7 @@ static uint32_t af_area_subj_en_hook(void) {
 #define AF_SUBJ_TAKEOVER2_BL  0x06702E00u /* bl 0x066FAF5E (AF controller status flag) */
 #define AF_SUBJ_TAKEOVER_TGT  0x066FAF5Eu
 #define AF_SNG_MODEL_EN_VA    0x08AA7B70u /* u8: stock 2-class single-human flash model submit flag */
-#define AF_AF_MODE_VA         0x08CC1818u /* 0=AFS, 1=AFC, 2=MF */
+
 
 static uint8_t g_saved_sng_en = 0u;
 static uint8_t g_sng_en_saved = 0u;
@@ -2141,11 +2479,7 @@ static uint8_t g_sng_en_saved = 0u;
 static uint32_t af_subj_takeover_hook(const uint8_t *af_cfg, const uint8_t *af_st) {
     uint32_t stock_ok = ((uint32_t (*)(const uint8_t *, const uint8_t *))(uintptr_t)(AF_SUBJ_TAKEOVER_TGT | 1u))(af_cfg, af_st);
     if (stock_ok) return 1u;
-    if ((g_af_cdnn_prof > 0u && (g_lock_af_valid || g_ai_snap_cnt > 0u)) || g_trk_active) {
-        /* Respect MF mode and internal AF pause/busy guards (0x090C7AA2, 0x090C5D30+0x620, af_cfg[0x67]==3) */
-        if (*(const volatile uint8_t *)(uintptr_t)AF_AF_MODE_VA == 2u) return 0u;
-        if (*(const volatile uint8_t *)(uintptr_t)0x090C7AA2u != 0u) return 0u;
-        if (*(const volatile uint32_t *)(uintptr_t)(0x090C5D30u + 0x620u) != 0u) return 0u;
+    if (af_has_target()) {
         if (af_cfg && af_cfg[0x67] == 3u) return 0u;
         g_af_hits++;
         return 1u;
@@ -2157,7 +2491,7 @@ static uint32_t af_subj_takeover_hook(const uint8_t *af_cfg, const uint8_t *af_s
  * & 0x066F9BE0 whenever ANY custom AI profile OR arbitrary Tap-to-Track is active!
  * (Returning 0 causes 0x06702478 -> 0x06702574 to zero out ALL 4 groups in 0x090C74C4!) */
 static uint32_t af_animal_en_hook(const void *cfg) {
-    if (g_trk_active || g_af_cdnn_prof > 0u) {
+    if (g_trk_active || g_lock_user || g_af_cdnn_prof > 0u) {
         return 1u;
     }
     return ((uint32_t (*)(const void *))(uintptr_t)(AF_ANM_EN_TGT | 1u))(cfg);
@@ -2174,6 +2508,7 @@ static void paf_rollback_all(const S5CoreApi *api) {
     g_af_damp_lvl    = 0u;
     g_af_cdnn_prof   = 0u;
     g_af_slot_mask   = 0x3Fu;
+    g_afs_delayed = 0u;
     g_af_afs_mode    = 0u;
     g_af_touch_track = 0u;
     g_prev_dir       = 0;
@@ -2220,11 +2555,9 @@ static void paf_rollback_all(const S5CoreApi *api) {
     bus->mode_state = 0u;
 }
 
-static void paf_try_hook_bl(const S5CoreApi *api, uint8_t mod_id, uint32_t site, uint32_t orig_tgt, uint32_t hook_fn) {
+static int paf_try_hook_bl(const S5CoreApi *api, uint8_t mod_id, uint32_t site, uint32_t orig_tgt, uint32_t hook_fn) {
     uint32_t stk = mod_thumb_branch_u32(site, orig_tgt, 1);
-    if (mod_read_u32(site) == stk) {
-        api->hook_patch_bl(mod_id, site, hook_fn);
-    }
+    return mod_read_u32(site) == stk && api->hook_patch_bl(mod_id, site, hook_fn);
 }
 
 static int paf_apply(const S5CoreApi *api, const CcState *st) {
@@ -2240,25 +2573,25 @@ static int paf_apply(const S5CoreApi *api, const CcState *st) {
 
     uint32_t active_mask = 0u;
     if (g_af_mode > 0u) {
-        paf_try_hook_bl(api, MOD_ID_P_AF_CTRL, AF_S2_WOBBLE_BL, AF_S2_WOBBLE_TGT, (uint32_t)(uintptr_t)&af_s2_wobble_hook);
-        paf_try_hook_bl(api, MOD_ID_P_AF_CTRL, AF_S2_HIST_BL,   AF_S2_HIST_TGT,   (uint32_t)(uintptr_t)&af_s2_hist_hook);
-        paf_try_hook_bl(api, MOD_ID_P_AF_CTRL, AF_S2_DECA_BL,   AF_S2_DEC_TGT,    (uint32_t)(uintptr_t)&af_s2_decide_hook);
-        paf_try_hook_bl(api, MOD_ID_P_AF_CTRL, AF_S2_DECB_BL,   AF_S2_DEC_TGT,    (uint32_t)(uintptr_t)&af_s2_decide_hook);
-        paf_try_hook_bl(api, MOD_ID_P_AF_CTRL, AF_S3_PEAK_BL,   AF_S3_PEAK_TGT,   (uint32_t)(uintptr_t)&af_s3_peak_hook);
-        paf_try_hook_bl(api, MOD_ID_P_AF_CTRL, AF_S3_MOTOR_BL,  AF_S3_MOTOR_TGT,  (uint32_t)(uintptr_t)&af_s3_motor_hook);
-        paf_try_hook_bl(api, MOD_ID_P_AF_CTRL, AF_S4_MULTI_BL,  AF_S4_EXIT_TGT,   (uint32_t)(uintptr_t)&af_s4_exit_hook);
-        paf_try_hook_bl(api, MOD_ID_P_AF_CTRL, AF_S4_SNG_BL,    AF_S4_EXIT_TGT,   (uint32_t)(uintptr_t)&af_s4_exit_hook);
-        paf_try_hook_bl(api, MOD_ID_P_AF_CTRL, AF_S4_TRK_BL,    AF_S4_EXIT_TGT,   (uint32_t)(uintptr_t)&af_s4_exit_hook);
-        paf_try_hook_bl(api, MOD_ID_P_AF_CTRL, AF_S4_SCHED_BL,  AF_S4_SCHED_TGT,  (uint32_t)(uintptr_t)&af_s4_sched_hook);
+        if (!paf_try_hook_bl(api, MOD_ID_P_AF_CTRL, AF_S2_WOBBLE_BL, AF_S2_WOBBLE_TGT, (uint32_t)(uintptr_t)&af_s2_wobble_hook)) goto conflict;
+        if (!paf_try_hook_bl(api, MOD_ID_P_AF_CTRL, AF_S2_HIST_BL,   AF_S2_HIST_TGT,   (uint32_t)(uintptr_t)&af_s2_hist_hook)) goto conflict;
+        if (!paf_try_hook_bl(api, MOD_ID_P_AF_CTRL, AF_S2_DECA_BL,   AF_S2_DEC_TGT,    (uint32_t)(uintptr_t)&af_s2_decide_hook)) goto conflict;
+        if (!paf_try_hook_bl(api, MOD_ID_P_AF_CTRL, AF_S2_DECB_BL,   AF_S2_DEC_TGT,    (uint32_t)(uintptr_t)&af_s2_decide_hook)) goto conflict;
+        if (!paf_try_hook_bl(api, MOD_ID_P_AF_CTRL, AF_S3_PEAK_BL,   AF_S3_PEAK_TGT,   (uint32_t)(uintptr_t)&af_s3_peak_hook)) goto conflict;
+        if (!paf_try_hook_bl(api, MOD_ID_P_AF_CTRL, AF_S3_MOTOR_BL,  AF_S3_MOTOR_TGT,  (uint32_t)(uintptr_t)&af_s3_motor_hook)) goto conflict;
+        if (!paf_try_hook_bl(api, MOD_ID_P_AF_CTRL, AF_S4_MULTI_BL,  AF_S4_EXIT_TGT,   (uint32_t)(uintptr_t)&af_s4_exit_hook)) goto conflict;
+        if (!paf_try_hook_bl(api, MOD_ID_P_AF_CTRL, AF_S4_SNG_BL,    AF_S4_EXIT_TGT,   (uint32_t)(uintptr_t)&af_s4_exit_hook)) goto conflict;
+        if (!paf_try_hook_bl(api, MOD_ID_P_AF_CTRL, AF_S4_TRK_BL,    AF_S4_EXIT_TGT,   (uint32_t)(uintptr_t)&af_s4_exit_hook)) goto conflict;
+        if (!paf_try_hook_bl(api, MOD_ID_P_AF_CTRL, AF_S4_SCHED_BL,  AF_S4_SCHED_TGT,  (uint32_t)(uintptr_t)&af_s4_sched_hook)) goto conflict;
         active_mask |= (1u << 0);
     }
 
     if (g_af_afs_mode > 0u) {
         if (g_af_mode == 0u) {
-            paf_try_hook_bl(api, MOD_ID_P_AF_AFS, AF_S3_MOTOR_BL, AF_S3_MOTOR_TGT, (uint32_t)(uintptr_t)&af_s3_motor_hook);
+            if (!paf_try_hook_bl(api, MOD_ID_P_AF_AFS, AF_S3_MOTOR_BL, AF_S3_MOTOR_TGT, (uint32_t)(uintptr_t)&af_s3_motor_hook)) goto conflict;
         }
-        paf_try_hook_bl(api, MOD_ID_P_AF_AFS, AF_AFS_STEP_BL, AF_S3_MOTOR_TGT, (uint32_t)(uintptr_t)&af_afs_step_hook);
-        paf_try_hook_bl(api, MOD_ID_P_AF_AFS, AF_AFS_CONF_BL, AF_AFS_CONF_TGT, (uint32_t)(uintptr_t)&af_afs_confirm_hook);
+        if (!paf_try_hook_bl(api, MOD_ID_P_AF_AFS, AF_AFS_STEP_BL, AF_S3_MOTOR_TGT, (uint32_t)(uintptr_t)&af_afs_step_hook)) goto conflict;
+        if (!paf_try_hook_bl(api, MOD_ID_P_AF_AFS, AF_AFS_CONF_BL, AF_AFS_CONF_TGT, (uint32_t)(uintptr_t)&af_afs_confirm_hook)) goto conflict;
         active_mask |= (1u << 2);
     }
 
@@ -2272,41 +2605,43 @@ static int paf_apply(const S5CoreApi *api, const CcState *st) {
         bus->mode_state = 0u;
 
         if (g_af_cdnn_prof > 0u && k_subj_pack_idx[g_af_cdnn_prof] > 0u) {
-            paf_try_hook_bl(api, MOD_ID_P_AF_CDNN, AF_CDNN_MULTI_BL, AF_CDNN_LOAD_TGT, (uint32_t)(uintptr_t)&af_cdnn_load_hook);
-            paf_try_hook_bl(api, MOD_ID_P_AF_CDNN, AF_CDNN_SNG_BL,   AF_CDNN_LOAD_TGT, (uint32_t)(uintptr_t)&af_cdnn_load_hook);
+            if (!paf_try_hook_bl(api, MOD_ID_P_AF_CDNN, AF_CDNN_MULTI_BL, AF_CDNN_LOAD_TGT, (uint32_t)(uintptr_t)&af_cdnn_load_hook)) goto conflict;
+            if (!paf_try_hook_bl(api, MOD_ID_P_AF_CDNN, AF_CDNN_SNG_BL,   AF_CDNN_LOAD_TGT, (uint32_t)(uintptr_t)&af_cdnn_load_hook)) goto conflict;
             active_mask |= (1u << 1);
+        }
+        /* Install 5-stage subject stability router + multi-subject touch select + live OSD bus publisher */
+        if (!paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_DSP_OUT_BL, AF_DSP_OUT_TGT, (uint32_t)(uintptr_t)&af_dsp_out_filter_hook)) goto conflict;
+        if (g_af_cdnn_prof > 0u) {
+            /* Source-level suppression of ALL stock HW ISP face/eye models & pipe 2 (ONLY custom AI runs!) */
+            if (!paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_HW_FACE_FETCH_BL, AF_HW_FACE_FETCH_TG, (uint32_t)(uintptr_t)&af_hw_face_fetch_hook)) goto conflict;
+            if (!paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_PIPE2_SUBMIT_BL,  AF_PIPE2_SUBMIT_TGT, (uint32_t)(uintptr_t)&af_pipe2_submit_hook)) goto conflict;
+            if (!paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_HW_FACE_BL,       AF_HW_FACE_TGT,      (uint32_t)(uintptr_t)&af_hw_face_guard_hook)) goto conflict;
+        }
+        /* Post-hook Focus-Window Builder (0x066F9BE0) + Takeover Gates + Area Gates so AI box drives REAL AF! */
+        if (!paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_FOCUS_WIN_BL,      AF_FOCUS_WIN_TGT,     (uint32_t)(uintptr_t)&af_focus_win_post_hook)) goto conflict;
+        if (!paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_SUBJ_TAKEOVER_BL,  AF_SUBJ_TAKEOVER_TGT, (uint32_t)(uintptr_t)&af_subj_takeover_hook)) goto conflict;
+        if (!paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_SUBJ_TAKEOVER2_BL, AF_SUBJ_TAKEOVER_TGT, (uint32_t)(uintptr_t)&af_subj_takeover_hook)) goto conflict;
+        if (!paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_AREA_EN_BL1,       AF_AREA_EN_TGT,       (uint32_t)(uintptr_t)&af_area_subj_en_hook)) goto conflict;
+        if (!paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_AREA_EN_BL2,       AF_AREA_EN_TGT,       (uint32_t)(uintptr_t)&af_area_subj_en_hook)) goto conflict;
+        if (!paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_AREA_EN_BL3,       AF_AREA_EN_TGT,       (uint32_t)(uintptr_t)&af_area_subj_en_hook)) goto conflict;
+        for (uint32_t i = 0u; i < 7u; ++i) {
+            if (!paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, k_anm_en_sites[i], AF_ANM_EN_TGT, (uint32_t)(uintptr_t)&af_animal_en_hook)) goto conflict;
+        }
+        if (g_af_touch_track == 2u) {
+            /* Install live Y-plane frame observer for arbitrary Tap-to-Track auto-extent & visual tracking */
+            if (!paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_DSP_SUBMIT_BL, AF_DSP_SUBMIT_TGT, (uint32_t)(uintptr_t)&af_dsp_submit_hook)) goto conflict;
+            active_mask |= (1u << 4);
         }
         /* Hot-swap live 4 MiB CEVA-XM4 model buffer in-place whenever selected AI pack changes! */
         af_cdnn_hot_reload_if_needed(k_subj_pack_idx[g_af_cdnn_prof]);
         bus->pack_idx = g_loaded_pack_idx;
-        /* Install 5-stage subject stability router + multi-subject touch select + live OSD bus publisher */
-        paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_DSP_OUT_BL, AF_DSP_OUT_TGT, (uint32_t)(uintptr_t)&af_dsp_out_filter_hook);
         if (g_af_cdnn_prof > 0u) {
-            /* Source-level suppression of ALL stock HW ISP face/eye models & pipe 2 (ONLY custom AI runs!) */
-            paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_HW_FACE_FETCH_BL, AF_HW_FACE_FETCH_TG, (uint32_t)(uintptr_t)&af_hw_face_fetch_hook);
-            paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_PIPE2_SUBMIT_BL,  AF_PIPE2_SUBMIT_TGT, (uint32_t)(uintptr_t)&af_pipe2_submit_hook);
-            paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_HW_FACE_BL,       AF_HW_FACE_TGT,      (uint32_t)(uintptr_t)&af_hw_face_guard_hook);
             if (!g_sng_en_saved) {
                 g_saved_sng_en = *(const volatile uint8_t *)(uintptr_t)AF_SNG_MODEL_EN_VA;
                 g_sng_en_saved = 1u;
             }
             *(volatile uint8_t *)(uintptr_t)AF_SNG_MODEL_EN_VA = 0u;
             af_clear_stock_hw_face_all(0);
-        }
-        /* Post-hook Focus-Window Builder (0x066F9BE0) + Takeover Gates + Area Gates so AI box drives REAL AF! */
-        paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_FOCUS_WIN_BL,      AF_FOCUS_WIN_TGT,     (uint32_t)(uintptr_t)&af_focus_win_post_hook);
-        paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_SUBJ_TAKEOVER_BL,  AF_SUBJ_TAKEOVER_TGT, (uint32_t)(uintptr_t)&af_subj_takeover_hook);
-        paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_SUBJ_TAKEOVER2_BL, AF_SUBJ_TAKEOVER_TGT, (uint32_t)(uintptr_t)&af_subj_takeover_hook);
-        paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_AREA_EN_BL1,       AF_AREA_EN_TGT,       (uint32_t)(uintptr_t)&af_area_subj_en_hook);
-        paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_AREA_EN_BL2,       AF_AREA_EN_TGT,       (uint32_t)(uintptr_t)&af_area_subj_en_hook);
-        paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_AREA_EN_BL3,       AF_AREA_EN_TGT,       (uint32_t)(uintptr_t)&af_area_subj_en_hook);
-        for (uint32_t i = 0u; i < 7u; ++i) {
-            paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, k_anm_en_sites[i], AF_ANM_EN_TGT, (uint32_t)(uintptr_t)&af_animal_en_hook);
-        }
-        if (g_af_touch_track == 2u) {
-            /* Install live Y-plane frame observer for arbitrary Tap-to-Track auto-extent & visual tracking */
-            paf_try_hook_bl(api, MOD_ID_P_AF_SUBJ, AF_DSP_SUBMIT_BL, AF_DSP_SUBMIT_TGT, (uint32_t)(uintptr_t)&af_dsp_submit_hook);
-            active_mask |= (1u << 4);
         }
         active_mask |= (1u << 3);
     } else {
@@ -2333,6 +2668,13 @@ static int paf_apply(const S5CoreApi *api, const CcState *st) {
     api->report_status(S5_PID_AF, active_mask ? S5_PSTAT_ACTIVE : S5_PSTAT_IDLE_OFF, 0u,
                        g_af_hits + g_af_s3_promotes + g_af_dfd_rev_cnt + g_lidar_hits,
                        active_mask, g_af_damped_cnt, g_af_cdnn_loaded);
+    return 1;
+
+conflict:
+    /* The controller, model and area gates must agree before taking over. */
+    paf_rollback_all(api);
+    af_cdnn_hot_reload_if_needed(0u);
+    api->report_status(S5_PID_AF, S5_PSTAT_CONFLICT_PAUSE, 0u, g_af_hits, 0u, 0u, 0u);
     return 1;
 }
 

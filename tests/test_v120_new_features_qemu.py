@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import struct
 from pathlib import Path
-from qemu_harness import S5QemuHarness, STATE_ADDR, TABLE_ADDR
+from qemu_harness import BASE_FOLDER, S5QemuHarness, STATE_ADDR, TABLE_ADDR
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REPORT_PATH = REPO_ROOT / "reports" / "v120_new_features_qemu_report.json"
@@ -45,7 +45,7 @@ def make_pink_cube_33() -> bytes:
 
 def run_suite() -> dict:
     results: dict[str, dict] = {}
-    build_dir = REPO_ROOT / "build" / "permanent_ecdsa"
+    build_dir = REPO_ROOT / "build" / BASE_FOLDER
     mods_dir = REPO_ROOT / "dist" / "MODS"
     out_dir = REPO_ROOT / "work" / "qemu_v120_new_features"
     out_dir.mkdir(parents=True, exist_ok=True)

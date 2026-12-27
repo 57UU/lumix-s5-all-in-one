@@ -48,9 +48,13 @@
 #define SD_HANDLES_BASE_VA   0x08AF6018u
 #define SD_SLOT1_CACHE_VA    (0x08AB0774u + 0x2Cu)
 
-/* 3. Safe Format */
+/* 3. Safe Format (deletes DCIM/PRIVATE/MISC media only, preserves firmware/mods/configs/LUT/AI,
+ *    and runs exact stock completion callback + ring release so camera UI never hangs!) */
 #define SAFEFMT_BL_VA        0x063EAE94u
 #define SAFEFMT_ORIG_TGT     0x063EACFAu
+#define SAFEFMT_REFRESH_FN   0x063EA1EAu /* void refresh_slot_fs_cache(uint32_t slot) */
+#define SAFEFMT_RELEASE_FN   0x063EA800u /* void release_fmt_job_slot(uint32_t job_handle) */
+#define SAFEFMT_RMDIR_FN     0x065C6CFCu /* int32_t fs_rmdir(const char *path) */
 
 /* 4. 27-Language Unlock */
 #define LANG_PB1_BL1_VA      0x0727B8F4u
@@ -246,17 +250,149 @@ static uint32_t sd_probe_hook(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3
     return rc;
 }
 
-/* ---- 3. Safe Format Hook ---- */
-static uint32_t safefmt_format_hook(void *fmt_ctx, uint32_t a1) {
-    if (g_safefmt_en) {
-        g_safefmt_blocks++;
-        if (g_sys_api) {
-            g_sys_api->report_status(S5_PID_SYSTEM, S5_PSTAT_ACTIVE, 0u,
-                                     g_sd_pb_skips + g_safefmt_blocks, g_sd_pb_skips, g_safefmt_blocks, g_sfx_loaded_cnt);
-        }
-        return 0u;
+/* ---- 3. Safe Format Hook (Media-Only Purge + Exact Stock Completion Protocol) ---- */
+#define SF_MAX_DIRS      64u
+#define SF_BATCH_FILES   48u
+#define SF_PATH_MAX      64u
+
+static char     g_sf_dirs[SF_MAX_DIRS][SF_PATH_MAX];
+static uint32_t g_sf_dir_cnt = 0u;
+static char     g_sf_files[SF_BATCH_FILES][SF_PATH_MAX];
+static uint32_t g_sf_file_cnt = 0u;
+
+typedef struct {
+    const char *dir;
+    uint8_t     collect_dirs;
+} SfScanCtx;
+
+static int sf_join_path(char *out, uint32_t cap, const char *dir, const char *name) {
+    uint32_t p = 0u;
+    if (!out || !dir || !name || !name[0] || name[0] == '.') return 0;
+    while (dir[p] && p + 2u < cap) { out[p] = dir[p]; p++; }
+    if (dir[p] || p == 0u) return 0;
+    if (out[p - 1u] != '\\') out[p++] = '\\';
+    uint32_t k = 0u;
+    while (name[k]) {
+        uint8_t c = (uint8_t)name[k];
+        if (c < 32u || c > 126u || c == '\\' || c == '/' || c == ':') return 0;
+        if (p + 1u >= cap) return 0;
+        out[p++] = (char)c;
+        k++;
     }
-    return ((uint32_t (*)(void *, uint32_t))(uintptr_t)(SAFEFMT_ORIG_TGT | 1u))(fmt_ctx, a1);
+    if (k == 0u || name[k - 1u] == '.' || name[k - 1u] == ' ') return 0;
+    out[p] = '\0';
+    return 1;
+}
+
+static int sf_scan_cb(const void *raw_ent, void *ctx_v) {
+    if (!raw_ent || !ctx_v) return 0;
+    const S5DirEntry *ent = (const S5DirEntry *)raw_ent;
+    const SfScanCtx *ctx = (const SfScanCtx *)ctx_v;
+    int is_dir = (ent->attr & 0x10u) != 0u;
+    if (ctx->collect_dirs) {
+        if (!is_dir) return 1;
+        if (g_sf_dir_cnt >= SF_MAX_DIRS) return 0;
+        if (sf_join_path(g_sf_dirs[g_sf_dir_cnt], SF_PATH_MAX, ctx->dir, ent->name))
+            g_sf_dir_cnt++;
+        return 1;
+    } else {
+        if (is_dir) return 1;
+        if (g_sf_file_cnt >= SF_BATCH_FILES) return 0;
+        if (sf_join_path(g_sf_files[g_sf_file_cnt], SF_PATH_MAX, ctx->dir, ent->name))
+            g_sf_file_cnt++;
+        return 1;
+    }
+}
+
+static uint32_t sf_purge_media_tree(const S5CoreApi *api, char drv_letter) {
+    if (!api || !api->fs_dir_list || !api->fs_unlink) return 0u;
+    if (drv_letter != 'A' && drv_letter != 'B') return 0u;
+    /* Strictly whitelist ONLY camera media roots — NEVER touch root firmware/mods/configs/LUT/S5_AF! */
+    static const char *const k_roots[3] = { "DCIM", "PRIVATE", "MISC" };
+    g_sf_dir_cnt = 0u;
+    for (uint32_t r = 0u; r < 3u && g_sf_dir_cnt < SF_MAX_DIRS; ++r) {
+        char *dst = g_sf_dirs[g_sf_dir_cnt];
+        dst[0] = drv_letter; dst[1] = ':'; dst[2] = '\\';
+        uint32_t p = 3u;
+        const char *rn = k_roots[r];
+        while (*rn && p + 1u < SF_PATH_MAX) dst[p++] = *rn++;
+        dst[p] = '\0';
+        g_sf_dir_cnt++;
+    }
+    /* BFS discover all subdirectories under DCIM / PRIVATE / MISC (bounded to SF_MAX_DIRS) */
+    for (uint32_t idx = 0u; idx < g_sf_dir_cnt && g_sf_dir_cnt < SF_MAX_DIRS; ++idx) {
+        SfScanCtx sc = { g_sf_dirs[idx], 1u };
+        (void)api->fs_dir_list(g_sf_dirs[idx], sf_scan_cb, &sc);
+    }
+    /* Delete all files bottom-up (deepest subdirs first), bounded loop guarantees termination */
+    uint32_t total_del = 0u;
+    int has_rmdir = (mod_read_u16(SAFEFMT_RMDIR_FN) != 0u);
+    for (int32_t d = (int32_t)g_sf_dir_cnt - 1; d >= 0; --d) {
+        for (uint32_t pass = 0u; pass < 256u; ++pass) {
+            g_sf_file_cnt = 0u;
+            SfScanCtx sc = { g_sf_dirs[d], 0u };
+            int rc = api->fs_dir_list(g_sf_dirs[d], sf_scan_cb, &sc);
+            if (rc < 0 || g_sf_file_cnt == 0u) break;
+            uint32_t pass_del = 0u;
+            for (uint32_t i = 0u; i < g_sf_file_cnt; ++i) {
+                if (api->fs_unlink(g_sf_files[i]) == 0) {
+                    pass_del++;
+                    total_del++;
+                }
+            }
+            if (pass_del == 0u) break; /* Stop if only locked/undeletable entries remain */
+        }
+        /* Remove emptied subdirectories (keep the 3 top-level roots or remove empty children cleanly) */
+        if (has_rmdir && d >= 3) {
+            (void)((int32_t (*)(const char *))(uintptr_t)(SAFEFMT_RMDIR_FN | 1u))(g_sf_dirs[d]);
+        }
+    }
+    return total_del;
+}
+
+static uint32_t safefmt_format_hook(void *fmt_ctx, uint32_t a1) {
+    if (!g_safefmt_en) {
+        return ((uint32_t (*)(void *, uint32_t))(uintptr_t)(SAFEFMT_ORIG_TGT | 1u))(fmt_ctx, a1);
+    }
+    uint32_t slot = 0u;
+    uint32_t job_handle = 0u;
+    uint32_t cb_va = 0u;
+    uint32_t ctx_va = (uint32_t)(uintptr_t)fmt_ctx;
+    if (ctx_va >= 0x06000000u && ctx_va < 0x40000000u && (ctx_va & 3u) == 0u) {
+        const volatile uint32_t *req = (const volatile uint32_t *)(uintptr_t)ctx_va;
+        job_handle = req[1];          /* [r4 + 0x04]: ring handle passed to 0x063EA800 */
+        slot       = req[2] & 0xFFFFu;/* [r4 + 0x08]: 0 = Slot 1 (A:), 1 = Slot 2 (B:) */
+        cb_va      = req[3];          /* [r4 + 0x0C]: completion callback void (*cb)(res) */
+        if (slot > 1u) {
+            return ((uint32_t (*)(void *, uint32_t))(uintptr_t)(SAFEFMT_ORIG_TGT | 1u))(fmt_ctx, a1);
+        }
+        (void)sf_purge_media_tree(g_sys_api, (slot == 0u) ? 'A' : 'B');
+    }
+    g_safefmt_blocks++;
+    if (g_sys_api) {
+        g_sys_api->report_status(S5_PID_SYSTEM, S5_PSTAT_ACTIVE, 0u,
+                                 g_sd_pb_skips + g_safefmt_blocks, g_sd_pb_skips, g_safefmt_blocks, g_sfx_loaded_cnt);
+    }
+    /* Exact stock completion protocol (0x063EAE02..0x063EAE46):
+     *   1) Write status=0 (OK), progress=100 (0x64) into result struct a1
+     *   2) Refresh FAT free-space/directory cache via 0x063EA1EA(slot)
+     *   3) Call completion callback cb_va(a1) so "Formatting..." UI exits cleanly
+     *   4) Advance/release FS worker job slot via 0x063EA800(job_handle) */
+    if (a1 >= 0x06000000u && a1 < 0x40000000u && (a1 & 1u) == 0u) {
+        volatile uint16_t *res = (volatile uint16_t *)(uintptr_t)a1;
+        res[0] = 0u;
+        res[1] = 0x64u;
+    }
+    if (ctx_va >= 0x06000000u && mod_read_u16(SAFEFMT_REFRESH_FN) != 0u) {
+        ((void (*)(uint32_t))(uintptr_t)(SAFEFMT_REFRESH_FN | 1u))(slot);
+    }
+    if (cb_va >= 0x06000000u && cb_va < 0x10000000u) {
+        ((void (*)(uint32_t))(uintptr_t)cb_va)(a1);
+    }
+    if (ctx_va >= 0x06000000u && mod_read_u16(SAFEFMT_RELEASE_FN) != 0u) {
+        ((void (*)(uint32_t))(uintptr_t)(SAFEFMT_RELEASE_FN | 1u))(job_handle);
+    }
+    return 0u;
 }
 
 /* ---- 4. 27-Language Unlock Hook ---- */
@@ -436,6 +572,17 @@ typedef struct {
 static char     g_clean_subdirs[8][24];
 static uint32_t g_clean_sub_cnt = 0u;
 
+/* Never enqueue a truncated name: it could refer to a different file. */
+static int cleansd_component_ok(const char *name, uint32_t capacity) {
+    for (uint32_t i = 0; i < capacity; ++i) {
+        uint8_t c = (uint8_t)name[i];
+        if (!c) return i && name[i - 1] != ' ' && name[i - 1] != '.';
+        if (c < 32u || c >= 127u || c == '/' || c == '\\' || c == ':' ||
+            c == '*' || c == '?' || (c == '.' && i && name[i - 1] == '.')) return 0;
+    }
+    return 0;
+}
+
 static int cleansd_collect_subdir_cb(const void *raw_ent, void *ctx_v) {
     (void)ctx_v;
     if (!raw_ent || g_clean_sub_cnt >= 8u) return 0;
@@ -446,6 +593,7 @@ static int cleansd_collect_subdir_cb(const void *raw_ent, void *ctx_v) {
     uint32_t p = 0u;
     const char *pfx = "A:\\DCIM\\";
     for (uint32_t k = 0u; pfx[k]; ++k) g_clean_subdirs[g_clean_sub_cnt][p++] = pfx[k];
+    if (!cleansd_component_ok(nm, sizeof(g_clean_subdirs[0]) - p)) { g_clean_skipped++; return 1; }
     for (uint32_t k = 0u; nm[k] && p < 23u; ++k) g_clean_subdirs[g_clean_sub_cnt][p++] = nm[k];
     g_clean_subdirs[g_clean_sub_cnt][p] = '\0';
     g_clean_sub_cnt++;
@@ -469,6 +617,7 @@ static int cleansd_dir_cb(const void *raw_ent, void *ctx_v) {
     uint32_t p = 0u;
     for (uint32_t i = 0u; ctx->dir[i] && p < 46u; ++i) full[p++] = ctx->dir[i];
     if (p > 0u && full[p - 1u] != '\\' && p < 46u) full[p++] = '\\';
+    if (!cleansd_component_ok(nm, sizeof(full) - p)) { g_clean_skipped++; return 1; }
     for (uint32_t i = 0u; nm[i] && p < 47u; ++i) full[p++] = nm[i];
     full[p] = '\0';
     if (!cleansd_path_allowed(full, ctx->inc_priv)) return 1;

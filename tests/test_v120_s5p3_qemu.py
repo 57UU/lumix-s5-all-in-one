@@ -14,7 +14,7 @@ import json
 import struct
 import zlib
 from pathlib import Path
-from qemu_harness import S5QemuHarness, STATE_ADDR, TABLE_ADDR
+from qemu_harness import BASE_FOLDER, S5QemuHarness, STATE_ADDR, TABLE_ADDR
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REPORT_PATH = REPO_ROOT / "reports" / "v120_s5p3_qemu_report.json"
@@ -49,7 +49,7 @@ def parse_s5p3_header(blob: bytes) -> dict:
 
 def run_suite() -> dict:
     results: dict[str, dict] = {}
-    build_dir = REPO_ROOT / "build" / "permanent_ecdsa"
+    build_dir = REPO_ROOT / "build" / BASE_FOLDER
     mods_dir = REPO_ROOT / "dist" / "MODS"
     out_dir = REPO_ROOT / "work" / "qemu_v120_s5p3"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -235,8 +235,43 @@ def run_suite() -> dict:
         assert h2.state_byte(0x2F) == 0, "live_photo_mode must NEVER persist across reboot!"
         results["kv3_cold_reboot_and_live_photo_guard"] = {"passed": True, "kv_files": list(k for k in saved_files if "KV" in k.upper() or "S5_CC" in k.upper())}
 
+    # 8. Real-world Luminol binary compatibility + full USB-C LUMIXLAB.S5P loading test!
+    lumixlab_path = mods_dir / "LUMIXLAB.S5P"
+    up_mfasst = REPO_ROOT / "work" / "upstream_v12" / "luminol-s5-plugins" / "plugins" / "mf" / "v1.0" / "mfasst.s5p"
+    up_wm     = REPO_ROOT / "work" / "upstream_v12" / "luminol-s5-plugins" / "plugins" / "wm" / "v1.0" / "wm.s5p"
+    compat_pkgs: list[tuple[str, pathlib.Path]] = [("LUMIXLAB.S5P", lumixlab_path)]
+    if up_mfasst.exists():
+        compat_pkgs.append(("UPMF.S5P", up_mfasst))
+    if up_wm.exists():
+        compat_pkgs.append(("UPWM.S5P", up_wm))
+    with S5QemuHarness(build_dir, out_dir / "run3_luminol_real_compat") as h3:
+        h3.ready_drive(0, True)
+        h3.files["A:\\MODS\\LIST.TXT"] = ("\n".join(nm for nm, _ in compat_pkgs) + "\n").encode("ascii")
+        for nm, fp in compat_pkgs:
+            h3.files[f"A:\\MODS\\{nm}"] = fp.read_bytes()
+        assert h3.open_control_center() == 1
+        led_hdr = struct.unpack("<6I", h3.e.read_mem(0x071FC000, 24))
+        assert led_hdr[0] == 0x474C5053, f"Bad S5P3Ledger magic: {led_hdr[0]:#x}"
+        slot_statuses = {}
+        for si in range(led_hdr[2]):
+            raw_slot = h3.e.read_mem(0x071FC000 + 24 + si * 56, 56)
+            fn = raw_slot[:16].split(b"\x00", 1)[0].decode("ascii", "replace")
+            mn = raw_slot[16:40].split(b"\x00", 1)[0].decode("ascii", "replace")
+            lbase, imgsz, crc_v, st_c, en_c, ar_c = struct.unpack_from("<IIIBBB", raw_slot, 40)
+            slot_statuses[fn] = {"mod": mn, "base": hex(lbase), "bytes": imgsz, "status": st_c, "arena": ar_c}
+        assert led_hdr[1] == len(compat_pkgs), f"Expected all {len(compat_pkgs)} real Luminol/LUMIXLAB plugins loaded, got {led_hdr[1]}: {slot_statuses}"
+        for nm, _ in compat_pkgs:
+            assert slot_statuses[nm]["status"] == 0, f"Plugin {nm} failed to load: {slot_statuses[nm]}"
+        results["luminol_real_3rdparty_and_full_lumixlab_usbc"] = {
+            "passed": True,
+            "loaded": led_hdr[1],
+            "arena0_used": led_hdr[3],
+            "arena2_used": led_hdr[4],
+            "slots": slot_statuses,
+        }
+
     summary = {
-        "version": "1.2.0",
+        "version": "1.2.1",
         "total": len(results),
         "passed": sum(1 for v in results.values() if v.get("passed")),
         "all_passed": all(v.get("passed") for v in results.values()),

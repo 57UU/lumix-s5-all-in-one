@@ -95,6 +95,33 @@ int main(void) {
     uint8_t *out17_pre = alloc_z(S5_LUT17_LEN);
     uint16_t beef[S5_LV_BEEF9_WORDS];
 
+    const char *bad[] = {
+        "LUT_3D_SIZE 9z", "LUT_3D_SIZE9", "DOMAIN_MIN 0 0", "DOMAIN_MAX NaN 1 1",
+        "LUT_3D_INPUT_RANGE 1 0", "LUT_3D_SIZE 9\nLUT_3D_SIZE 9",
+        "LUT_3D_SIZE 9\n0 0 1e+", "LUT_3D_SIZE 9\n0 0 1junk",
+        "LUT_3D_SIZE 9\n0 0 1 2", "LUT_3D_SIZE 9\nNaN 0 0",
+        "DOMAIN_MIN 1 0 0\nLUT_3D_SIZE 9\n0 0 0", "LUT_3D_SIZE 9\n0+1 1"
+    };
+    for (unsigned i = 0; i < sizeof(bad)/sizeof(*bad); ++i) {
+        S5CubeStream st;
+        s5_cube_stream_init(&st, out17, out33_a, NULL);
+        for (const char *q = bad[i]; *q; ++q) s5_cube_stream_feed(&st, q, 1);
+        s5_cube_stream_feed(&st, "\n", 1);
+        if (!st.info.err) { printf("Accepted malformed line %u\n", i); ++fails; }
+    }
+    S5CubeStream tiny;
+    s5_cube_stream_init(&tiny, out17, out33_a, beef);
+    const char *header = "LUT_3D_INPUT_RANGE 0 1\nLUT_3D_SIZE 9\n#";
+    s5_cube_stream_feed(&tiny, header, (uint32_t)strlen(header));
+    for (int i = 0; i < 500; ++i) s5_cube_stream_feed(&tiny, "x", 1);
+    for (int i = 0; i < 729; ++i) s5_cube_stream_feed(&tiny, "\n.5 1 0", 7);
+    if (!s5_cube_stream_finish(&tiny) || out33_a[S5_LUT33_LEN-3] != 128) ++fails;
+    s5_cube_stream_feed(&tiny, "0 0 0\n", 6);
+    if (!tiny.info.err) ++fails;
+    s5_cube_stream_init(&tiny, out17, NULL, NULL);
+    for (int i = 0; i < 150; ++i) s5_cube_stream_feed(&tiny, "0", 1);
+    if (!tiny.info.err) ++fails;
+
     /* 1. Test 17^3, 33^3, 65^3 streaming with tricky chunk sizes & CRLF & sci notation */
     int sizes[3] = { 17, 33, 65 };
     uint32_t chunks[3] = { 17, 31, 2048 };

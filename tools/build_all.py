@@ -41,7 +41,7 @@ S5_MOD_HDR_MAGIC = 0x444D3553  # "S5MD"
 S5_BASE_ID_MAGIC = 0x56423553  # "S5BV"
 S5_PLUGIN_HDR_MAGIC = 0x31503553  # "S5P1"
 S5_MOD_ABI_VERSION = 4
-S5_VERSION_PACKED = 0x00010200  # v1.2.0
+S5_VERSION_PACKED = 0x00010201  # v1.2.1
 S5_BASE_CAPS_V110 = 0x0000000F  # FN_CLEAN_EXIT | REAR_TOUCH | RAW_CALLBACK | MULTI_PLUGIN
 
 # 8 Independent .S5P plugins linked into non-overlapping slots [0x07150000, 0x071F8000)
@@ -298,7 +298,7 @@ def build_base_program(dec_dir: Path, out_dir: Path, permanent_ecdsa: bool) -> d
     import s5_version
     vinfo = s5_version.compute_versions()
     variant_id = 2 if permanent_ecdsa else 1
-    build_tag = (b"AIO-v1.2.0-UNIF" if permanent_ecdsa else b"AIO-v1.2.0-SAFE").ljust(24, b"\x00")[:24]
+    build_tag = (b"AIO-v1.2.1-UNIF" if permanent_ecdsa else b"AIO-v1.2.1-SAFE").ljust(24, b"\x00")[:24]
     ldr_crc = zlib.crc32(payload) & 0xFFFFFFFF
     id_body = struct.pack(
         "<8I",
@@ -451,7 +451,7 @@ def build_sd_mod(out_dir: Path, mod_out: Path) -> dict:
     return {
         "file": mod_out.name,
         "abi_version": S5_MOD_ABI_VERSION,
-        "version": "1.2.0",
+        "version": "1.2.1",
         "total_bytes": len(mod_blob),
         "load_addr": f"0x{MOD_LOAD_ADDR:08x}",
         "entry_addr": f"0x{entry_addr:08x}",
@@ -496,7 +496,7 @@ def build_plugins(build_dir: Path, plugins_out_dir: Path) -> list[dict]:
             "plugin_id": pid,
             "file": out_name,
             "source": f"plugins/{src_name}",
-            "version": "1.2.0",
+            "version": "1.2.1",
             "slot_addr": f"0x{slot_addr:08x}",
             "slot_max_bytes": slot_max,
             "total_bytes": len(blob),
@@ -542,6 +542,8 @@ def main() -> None:
             cmd = [sys.executable, str(s5p3_builder), str(src_c), "-o", str(out_s5p)]
             if src_c.stem.lower() == "lidareye":
                 cmd.append("--ext48")
+            elif src_c.stem.lower() == "lumixlab":
+                cmd.extend(["-I", str(s5p3_src_dir / "lumixlab_sdk"), "-I", str(s5p3_src_dir)])
             subprocess.run(cmd, check=True)
 
     # 3. Build unified firmware base (S5___V30.bin)
@@ -551,7 +553,7 @@ def main() -> None:
     variants = [
         ("permanent_ecdsa", True, "S5___V30.bin"),
     ]
-    summary = {"version": "1.2.0", "abi_version": S5_MOD_ABI_VERSION, "s5_mod": mod_info, "plugins": plugins_info, "bases": {}}
+    summary = {"version": "1.2.1", "abi_version": S5_MOD_ABI_VERSION, "s5_mod": mod_info, "plugins": plugins_info, "bases": {}}
     for label, perm_ecdsa, bin_name in variants:
         v_dir = args.build_dir / label
         v_dir.mkdir(parents=True, exist_ok=True)

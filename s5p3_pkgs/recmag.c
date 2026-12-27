@@ -6,7 +6,7 @@
  *   Blindly patching 0x87320A20 / 0x87312802 is also unsafe without live-hit confirmation.
  *
  *   Therefore, RECMAG.S5P ships as a 100% READ-ONLY diagnostic probe:
- *     - Records live transitions of REC (0x0B3939D8), AF/MF (0x08CC1818), lens (0x090C66D4),
+ *     - Records live transitions of REC (0x0B3939D8), AF/MF (0x090C946F), lens (0x090C66D4),
  *       PB1 gate flags (0x0B3978C2, 0x0B397590), and half-shutter (0x090C6094).
  *     - Dumps concise snapshots to A:\S5_DK.LOG when the user enables debug logging.
  *     - Zero writes to firmware RAM or .text; safe to load/unload at any time!
@@ -17,7 +17,7 @@
 #define RM_VA_REC_FLAG     0x0B3939D8u /* 0x0B392E90 + 0xB48 (read-only!) */
 #define RM_VA_PB1_78C2     0x0B3978C2u
 #define RM_VA_PB1_7590     0x0B397590u
-#define RM_VA_FOCUS_MODE   0x08CC1818u /* 0=AFS, 1=AFC, 2=MF */
+#define RM_VA_FOCUS_MODE   0x090C946Fu /* 3=MF, 5/6=AFC */
 #define RM_VA_ELEC_LENS    0x090C66D4u
 #define RM_VA_HALF_SHUTTER 0x090C6094u
 #define RM_FOURCC          0x474D4352u /* "RCMG" */

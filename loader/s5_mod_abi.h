@@ -259,6 +259,91 @@ typedef struct {
     char     filename[16]; /* e.g. "S5_VID.S5P" */
 } S5PluginLiveInfo;
 
+/* ---- Unified Photo CDU Pipeline ABI (100% binary-compatible with Luminol s5_photo_abi.h) ---- */
+typedef int32_t S5PhotoHandle;
+
+#define S5_PHOTO_INVALID_HANDLE      (-1)
+#define S5_PHOTO_MAX_EFFECTS         8u
+#define S5_PHOTO_MAX_SLICES          8u
+#define S5_PHOTO_EXIF_NOTE_MAX       48u
+#define S5_PHOTO_EXIF_SW_MAX         64u
+
+#define S5_PHOTO_FLAG_DECIMATED_NV16 (1u << 0)
+#define S5_PHOTO_FLAG_NV12           (1u << 1)
+#define S5_PHOTO_FLAG_NO_DAG_SERIAL  (1u << 2)
+#define S5_PHOTO_FLAG_96MP_JPEG      (1u << 3)
+#define S5_PHOTO_FLAG_HIGHRES_JPEG   (1u << 4)
+
+enum {
+    S5_PHOTO_ACT_BAKE_FULL      = 2u,
+    S5_PHOTO_ACT_BAKE_EST       = 3u,
+    S5_PHOTO_ACT_BAKE_REMAINDER = 4u,
+};
+
+typedef struct {
+    uint32_t y_va;
+    uint32_t c_va;
+    uint32_t h;
+    uint32_t ys;
+    uint32_t cs;
+    uint32_t dith_mul;
+    uint32_t dith_add;
+    uint32_t phys_row0;
+    uint32_t phys_step;
+} S5PhotoSlice;
+
+typedef struct S5PhotoPass S5PhotoPass;
+typedef void (*s5_photo_set_exif_fn)(S5PhotoPass *pass, const char *note);
+
+struct S5PhotoPass {
+    uint32_t     y_va;
+    uint32_t     c_va;
+    uint32_t     y_phys;
+    uint32_t     c_phys;
+    uint32_t     w;
+    uint32_t     h;
+    uint32_t     raw_h;
+    uint32_t     phys_h;
+    uint32_t     y_stride;
+    uint32_t     c_stride;
+    uint32_t     row_span;
+
+    uint8_t      ch;
+    uint8_t      site;
+    uint8_t      is_nv16;
+    uint8_t      is_est;
+    uint8_t      decimated;
+    uint8_t      est_k;
+    uint8_t      y_cached;
+    uint8_t      c_cached;
+    uint8_t      photo_style;
+    uint8_t      action;
+    uint8_t      skip_step;
+    uint8_t      slice_count;
+    S5PhotoSlice slices[S5_PHOTO_MAX_SLICES];
+
+    uint8_t      modified;
+    uint8_t      touched_partial;
+    uint8_t      extended_geometry;
+    uint8_t      pad;
+
+    s5_photo_set_exif_fn set_exif;
+    int32_t              _slot;
+};
+
+typedef void (*s5_photo_process_fn)(void *ctx, S5PhotoPass *pass);
+typedef void (*s5_photo_exif_fn)(void *ctx, char *out_note, uint32_t cap);
+
+typedef struct {
+    uint32_t            plugin_fourcc;
+    uint32_t            flags;
+    uint16_t            min_w;
+    uint16_t            min_h;
+    void               *ctx;
+    s5_photo_process_fn process;
+    s5_photo_exif_fn    on_exif;
+} S5PhotoEffectSpec;
+
 /* Stable API table exported by Core (S5_MOD.BIN) to all independent .S5P plugins */
 typedef struct S5CoreApi {
     uint32_t abi_version;
@@ -290,6 +375,12 @@ typedef struct S5CoreApi {
     int     (*fs_dir_list)(const char *dir_path, int (*cb)(const void *entry, void *ctx), void *ctx);
     uint32_t core_fingerprint;   /* S5_CORE_FINGERPRINT */
     uint32_t base_fingerprint;   /* S5_BASE_FINGERPRINT */
+    /* v1.2.1 unified Photo CDU pipeline API (appended, ABI v4 compatible) */
+    S5PhotoHandle (*photo_register)(const S5PhotoEffectSpec *spec);
+    int           (*photo_unregister)(S5PhotoHandle h);
+    int           (*photo_set_active)(S5PhotoHandle h, int active);
+    void          (*photo_notify_cfg_changed)(S5PhotoHandle h);
+    uint32_t      (*photo_get_dag_stats)(uint32_t *out_refcount);
 } S5CoreApi;
 
 typedef int (*s5_plugin_entry_fn)(const S5CoreApi *api, uint32_t cmd, void *arg);
@@ -345,7 +436,13 @@ typedef struct {
     uint8_t  af_tune_conf_lvl;    /* 0=sensitive(0.35), 1=std(0.45), 2=strict(0.55) */
     uint8_t  af_tune_smooth_lvl;  /* 0=snappy, 1=balanced, 2=cinema-smooth */
     uint8_t  af_tune_vote_lvl;    /* 0=2-vote fast, 1=3-vote std, 2=4-vote steady */
-    uint8_t  reserved_fav[18];    /* reserved (Favorites Menu removed) */
+    /* v1.2.1 Core Photo CDU pipeline live telemetry (replaces 18B reserved_fav, 4B aligned) */
+    uint32_t cdu_baked_cnt;
+    uint32_t cdu_est_cnt;
+    uint32_t cdu_dag_edges;
+    uint8_t  cdu_mounted;
+    uint8_t  cdu_last_skip_reason;
+    uint8_t  reserved_fav[4];
 } S5V12ExtState;
 
 _Static_assert(sizeof(S5V12ExtState) <= 0x100u, "S5V12ExtState fits in 256B");

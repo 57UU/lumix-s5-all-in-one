@@ -84,11 +84,15 @@ typedef struct {
 
 /* Double-buffered 17^3 Direct-YCbCr LUT (atomic swap prevents mid-bake tearing!)
  * + Double-buffered 9^3 0xBEEF LiveView ISP lookup table (2,944 B each, 32B aligned) */
-static uint8_t  g_lut17_buf[2][4913u * 3u] __attribute__((aligned(32)));
+typedef union {
+    uint8_t rgb[4913u * 3u]; /* SD parser uses interleaved 8-bit RGB. */
+    uint32_t yuv[4913u];    /* Y and Cb in separate 16-bit multiply lanes, Cr in between. */
+} ColorLattice;
+static ColorLattice g_lut17_buf[2] __attribute__((aligned(32)));
 static volatile uint8_t g_lut17_idx = 0u;
 static uint16_t g_lv_beef9_buf[2][S5_LV_BEEF9_WORDS] __attribute__((aligned(32)));
 static volatile uint8_t g_lv_beef_idx = 0u;
-#define g_lut17_ycbcr (g_lut17_buf[g_lut17_idx])
+#define g_lut17_ycbcr (g_lut17_buf[g_lut17_idx].rgb)
 #define g_lv_beef9    (g_lv_beef9_buf[g_lv_beef_idx])
 static const S5CoreApi *g_col_api  = 0;
 static uint32_t g_lv_saved_slot1   = 0u;
@@ -113,7 +117,7 @@ static uint8_t  g_col_half_frame   = 0u;
 static uint8_t  g_col_pose_auto    = 0u;
 static uint32_t g_col_bake_hits    = 0u;
 static uint32_t g_col_frame_hits   = 0u;
-static uint8_t  g_lut17_is_rgb     = 0u; /* 1 when active g_lut17_ycbcr holds RGB 17^3 from SD .cube */
+static uint8_t g_lut17_is_rgb[2]; /* Format belongs to the buffer published by idx. */
 static uint8_t  g_sd_io_buf[2048] __attribute__((aligned(64)));
 static S5CubeStream g_sd_stream;
 static uint8_t *g_lut33_a          = 0;  /* Heap-backed 33^3 RGB LUT A (107,811 B) */
@@ -206,33 +210,42 @@ static inline int32_t col_clamp(int32_t v, int32_t lo, int32_t hi) {
     return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
 
-/* 81-wavelength (380..780nm, 5nm step) fixed-point spectral dye transmission model.
- * Evaluates RGB transmittance across 81 discrete wavelengths with Gaussian dye absorption
- * bands and CIE-weighted observer integration -> Q8 output RGB. */
-static void spktr_eval_81wl_rgb(int32_t r_in, int32_t g_in, int32_t b_in,
-                                const FilmStockSpec *f, int32_t *or_, int32_t *og_, int32_t *ob_) {
-    /* Accumulate across 81 wavelengths using piecewise-triangular CIE & dye bands (zero FPU) */
-    int32_t xr = 0, xg = 0, xb = 0;
-    int32_t wr = 0, wg = 0, wb = 0;
-    for (int32_t wl = 0; wl < 81; ++wl) {
-        /* Band weights: Blue peaks wl=16 (460nm), Green wl=32 (540nm), Red wl=52 (640nm) */
-        int32_t db = wl - 16; if (db < 0) db = -db;
-        int32_t dg = wl - 32; if (dg < 0) dg = -dg;
-        int32_t dr = wl - 52; if (dr < 0) dr = -dr;
-        int32_t cb = (db < 18) ? (18 - db) : 0;
-        int32_t cg = (dg < 20) ? (20 - dg) : 0;
-        int32_t cr = (dr < 22) ? (22 - dr) : 0;
-        int32_t energy = (r_in * cr + g_in * cg + b_in * cb) / ((cr + cg + cb) ? (cr + cg + cb) : 1);
-        /* Spectral dye attenuation (subtle wavelength-dependent warm/cool shift) */
-        int32_t dye_mod = 256 + ((wl - 40) * f->halation_warm) / 40;
-        int32_t trans = (energy * dye_mod) >> 8;
-        xr += trans * cr; wr += cr;
-        xg += trans * cg; wg += cg;
-        xb += trans * cb; wb += cb;
+/* Prepare once per lattice. Wavelengths 74..80 have zero weight.
+ * Keep BOTH per-band truncations: a single RGB matrix changes dark tones. */
+typedef struct {
+    uint8_t r, g, b;
+    uint16_t dye;
+    uint32_t reciprocal;
+} FilmBand;
+
+static void spktr_prepare(FilmBand bands[74], const FilmStockSpec *f) {
+    for (int wl = 0; wl < 74; ++wl) {
+        FilmBand *v = &bands[wl];
+        v->r = col_clamp(22 - (wl < 52 ? 52 - wl : wl - 52), 0, 22);
+        v->g = col_clamp(20 - (wl < 32 ? 32 - wl : wl - 32), 0, 20);
+        v->b = col_clamp(18 - (wl < 16 ? 16 - wl : wl - 16), 0, 18);
+        v->dye = 256 + ((wl - 40) * f->halation_warm) / 40;
+        uint32_t d = v->r + v->g + v->b;
+        /* d <= 24, numerator <= 255*d. Error < 1/d, product < 2^32. */
+        v->reciprocal = ((1u << 20) + d - 1u) / d;
     }
-    int32_t r = wr ? (xr / wr) : r_in;
-    int32_t g = wg ? (xg / wg) : g_in;
-    int32_t b = wb ? (xb / wb) : b_in;
+}
+
+static void spktr_eval_81wl_rgb(int32_t r_in, int32_t g_in, int32_t b_in,
+                                const FilmBand bands[74], const FilmStockSpec *f,
+                                int32_t *or_, int32_t *og_, int32_t *ob_) {
+    int32_t xr = 0, xg = 0, xb = 0;
+    for (int wl = 0; wl < 74; ++wl) {
+        const FilmBand *v = &bands[wl];
+        uint32_t weighted = r_in * v->r + g_in * v->g + b_in * v->b;
+        int32_t energy = (weighted * v->reciprocal) >> 20;
+        int32_t trans = (energy * v->dye) >> 8;
+        xr += trans * v->r;
+        xg += trans * v->g;
+        xb += trans * v->b;
+    }
+    /* Sums of the triangular observer weights, blue clipped at 380 nm. */
+    int32_t r = xr / 484, g = xg / 400, b = xb / 323;
 
     /* H&D S-curve (toe lift + shoulder roll-off) */
     r = (r * f->r_gain_q8) >> 8;
@@ -345,7 +358,7 @@ static int pcol_is_cube_name(const char *s) {
     if (!s || s[0] == '\0' || s[0] == '.') return 0;
     uint32_t n = 0u;
     while (s[n] != '\0' && n < 63u) n++;
-    if (n < 6u) return 0;
+    if (n < 6u || n >= CC_NAME_LEN) return 0;
     const char *e = s + n - 5u;
     char c1 = (e[1] >= 'A' && e[1] <= 'Z') ? (char)(e[1] + 32) : e[1];
     char c2 = (e[2] >= 'A' && e[2] <= 'Z') ? (char)(e[2] + 32) : e[2];
@@ -407,8 +420,12 @@ static int pcol_stream_open_cube(const char *path, uint8_t *out17, uint8_t *out3
     for (uint32_t chunks = 0u; chunks < 8192u; ++chunks) { /* cap ~16 MiB */
         mod_dcache_clean_inv((uint32_t)(uintptr_t)g_sd_io_buf, sizeof(g_sd_io_buf));
         uint32_t stat[2] = { 0u, 0u };
-        if (p_read(fd, g_sd_io_buf, 0u, sizeof(g_sd_io_buf), 0u, stat) != 0u || stat[1] == 0u)
+        if (p_read(fd, g_sd_io_buf, 0u, sizeof(g_sd_io_buf), 0u, stat) != 0u ||
+            stat[1] > sizeof(g_sd_io_buf)) {
+            g_sd_stream.info.err = S5_CUBE_ERR_TRUNC;
             break;
+        }
+        if (!stat[1]) break;
         mod_dcache_clean_inv((uint32_t)(uintptr_t)g_sd_io_buf, stat[1]);
         s5_cube_stream_feed(&g_sd_stream, (const char *)g_sd_io_buf, stat[1]);
         if (g_sd_stream.info.err != S5_CUBE_OK) break;
@@ -427,7 +444,7 @@ static int pcol_load_sd_cube(const S5CoreApi *api, const CcState *st) {
         if (mst && mst->sd_fname[0] != '\0') pcol_str_copy(fname, (const char *)mst->sd_fname);
     }
     if (fname[0] == '\0') {
-        g_sd_cube_valid = 0u;
+        g_sd_cube_valid = g_lut17_valid = g_lut33_a_valid = 0u;
         g_sd_last_err   = S5_CUBE_ERR_HDR;
         if (mst) mst->sd_lut_loaded = 0u;
         return 0;
@@ -441,7 +458,7 @@ static int pcol_load_sd_cube(const S5CoreApi *api, const CcState *st) {
     path[7u + n] = '\0';
 
     uint8_t bk = (uint8_t)(g_lut17_idx ^ 1u);
-    uint8_t *dst17 = g_lut17_buf[bk];
+    uint8_t *dst17 = g_lut17_buf[bk].rgb;
     uint8_t *dst33 = pcol_alloc_lut33_buf(api, &g_lut33_a) ? g_lut33_a : 0;
     uint16_t *beef_dst = (uint16_t *)(uintptr_t)COL_SD_BEEF_BUF_VA;
 
@@ -461,9 +478,9 @@ static int pcol_load_sd_cube(const S5CoreApi *api, const CcState *st) {
     }
 
     mod_dcache_clean_inv(COL_SD_BEEF_BUF_VA, S5_LV_BEEF9_WORDS * 2u);
+    g_lut17_is_rgb[bk] = 1u;
     __asm__ volatile("dmb sy" ::: "memory");
     g_lut17_idx    = bk;
-    g_lut17_is_rgb = 1u;
     g_lut17_valid  = 1u;
     g_lut33_a_valid = (dst33 != 0) ? 1u : 0u;
     g_sd_cube_valid = 1u;
@@ -538,6 +555,8 @@ static int pcol_pack_lv_beef9(const CcState *st, uint8_t slot_in, uint8_t engine
     int32_t a = (int32_t)k_str_q8[st->lut_strength_idx & 3u];
     uint8_t dual = (engine_mode == 0u) ? st->lut_dual_slot : 0u;
     uint8_t film = st->film_stock_idx & 7u;
+    FilmBand bands[74];
+    if (engine_mode == 1u) spktr_prepare(bands, &k_film_stocks[film]);
     uint8_t bk = (uint8_t)(g_lv_beef_idx ^ 1u);
     uint16_t *dst = g_lv_beef9_buf[bk];
 
@@ -552,7 +571,7 @@ static int pcol_pack_lv_beef9(const CcState *st, uint8_t slot_in, uint8_t engine
             g_lv_beef_idx = bk;
             return 1;
         }
-        if (!g_lut17_valid || !g_lut17_is_rgb) {
+        if (!g_lut17_valid || !g_lut17_is_rgb[g_lut17_idx]) {
             for (uint32_t i = 0u; i < S5_LV_BEEF9_WORDS; ++i) dst[i] = sd[i];
             mod_dcache_clean_inv((uint32_t)(uintptr_t)dst, S5_LV_BEEF9_WORDS * 2u);
             g_lv_beef_idx = bk;
@@ -574,7 +593,7 @@ static int pcol_pack_lv_beef9(const CcState *st, uint8_t slot_in, uint8_t engine
                 int32_t r0 = (int32_t)((ri * 255u + 4u) / 8u);
                 int32_t r1 = r0, g1 = g0, b1 = b0;
                 if (engine_mode == 1u) {
-                    spktr_eval_81wl_rgb(r0, g0, b0, &k_film_stocks[film], &r1, &g1, &b1);
+                    spktr_eval_81wl_rgb(r0, g0, b0, bands, &k_film_stocks[film], &r1, &g1, &b1);
                 } else {
                     if (slot_in == 16u) {
                         s5_eval_lut17_rgb_tetra(g_lut17_ycbcr, r0, g0, b0, &r1, &g1, &b1);
@@ -721,8 +740,10 @@ static void pcol_bake_lut17(const CcState *st) {
     g_col_film_idx    = st->film_stock_idx & 7u;
 
     uint8_t bk = (uint8_t)(g_lut17_idx ^ 1u);
-    uint8_t *dst = g_lut17_buf[bk];
+    uint32_t *dst = g_lut17_buf[bk].yuv;
 
+    FilmBand bands[74];
+    if (st->color_engine_mode == 1u) spktr_prepare(bands, &k_film_stocks[g_col_film_idx]);
     /* Bake 17^3 Direct-YCbCr lattice (nodes at min(k*16, 255)) into back buffer */
     for (uint32_t iy = 0u; iy < 17u; ++iy) {
         int32_t Y = (iy == 16u) ? 255 : (int32_t)(iy * 16u);
@@ -738,7 +759,7 @@ static void pcol_bake_lut17(const CcState *st) {
 
                 int32_t r1 = r0, g1 = g0, b1 = b0;
                 if (st->color_engine_mode == 1u) {
-                    spktr_eval_81wl_rgb(r0, g0, b0, &k_film_stocks[g_col_film_idx], &r1, &g1, &b1);
+                    spktr_eval_81wl_rgb(r0, g0, b0, bands, &k_film_stocks[g_col_film_idx], &r1, &g1, &b1);
                 } else if (st->color_engine_mode == 0u && slot > 0u) {
                     col_eval_builtin_slot(slot, r0, g0, b0, &r1, &g1, &b1);
                     if (g_col_dual_slot > 0u) {
@@ -757,16 +778,14 @@ static void pcol_bake_lut17(const CcState *st) {
                 int32_t Cbo = col_clamp(128 + ((-43 * ro - 85 * go + 128 * bo) >> 8), 0, 255);
                 int32_t Cro = col_clamp(128 + ((128 * ro - 107 * go - 21 * bo) >> 8), 0, 255);
 
-                uint32_t idx = ((iy * 17u + icb) * 17u + icr) * 3u;
-                dst[idx + 0u] = (uint8_t)Yo;
-                dst[idx + 1u] = (uint8_t)Cbo;
-                dst[idx + 2u] = (uint8_t)Cro;
+                uint32_t idx = (iy * 17u + icb) * 17u + icr;
+                dst[idx] = (uint32_t)Yo | ((uint32_t)Cro << 8) | ((uint32_t)Cbo << 16);
             }
         }
     }
+    g_lut17_is_rgb[bk] = 0u;
     __asm__ volatile("dmb sy" ::: "memory");
     g_lut17_idx    = bk;
-    g_lut17_is_rgb = 0u;
     g_lut17_valid  = 1u;
     g_col_bake_hits++;
 }
@@ -822,7 +841,7 @@ static void pcol_apply_dual33_to_yuv(ColorProcessReq *req) {
 }
 
 /* Fallback 17^3 RGB tetrahedral pass (used when SD .cube is loaded & DRAM heap unavailable) */
-static void pcol_apply_rgb17_to_yuv(ColorProcessReq *req) {
+static void pcol_apply_rgb17_to_yuv(ColorProcessReq *req, const uint8_t *lut) {
     if (!g_lut17_valid || !req || !req->y_plane || !req->uv_plane) return;
     uint32_t w = req->width & ~1u, h = req->height, st = req->stride ? req->stride : req->width;
     int dith_shift = req->is_vlog ? 0 : 1;
@@ -850,7 +869,7 @@ static void pcol_apply_rgb17_to_yuv(ColorProcessReq *req) {
                     int32_t g0 = col_clamp(Y - g_off, 0, 255);
                     int32_t b0 = col_clamp(Y + b_off, 0, 255);
                     int32_t r1, g1, b1;
-                    s5_eval_lut17_rgb_tetra(g_lut17_ycbcr, r0, g0, b0, &r1, &g1, &b1);
+                    s5_eval_lut17_rgb_tetra(lut, r0, g0, b0, &r1, &g1, &b1);
                     if (g_col_dual_slot > 0u && g_col_dual_slot <= 15u) {
                         int32_t r2, g2, b2;
                         col_eval_builtin_slot(g_col_dual_slot, r1, g1, b1, &r2, &g2, &b2);
@@ -878,7 +897,7 @@ static void pcol_apply_rgb17_to_yuv(ColorProcessReq *req) {
 }
 
 /* 17^3 Direct-YCbCr Tetrahedral Interpolation + 4x4 Bayer Ordered Dithering */
-static void pcol_apply_lut17_to_yuv(ColorProcessReq *req) {
+static void pcol_apply_lut17_to_yuv(ColorProcessReq *req, const uint32_t *lut) {
     if (!g_lut17_valid || !req || !req->y_plane || !req->uv_plane) return;
     uint32_t w = req->width & ~1u, h = req->height, st = req->stride ? req->stride : req->width;
     int dith_shift = req->is_vlog ? 0 : 1; /* V-Log gets stronger +-1.50 LSB anti-banding dither */
@@ -895,9 +914,7 @@ static void pcol_apply_lut17_to_yuv(ColorProcessReq *req) {
             /* Monotonic fraction without 247->248 step jump */
             uint32_t cb_f = (cb == 255u) ? 16u : (cb & 15u);
             uint32_t cr_f = (cr == 255u) ? 16u : (cr & 15u);
-            uint32_t cb_n = (cb_i < 16u) ? (cb_i + 1u) : 16u;
-            uint32_t cr_n = (cr_i < 16u) ? (cr_i + 1u) : 16u;
-
+            const uint32_t *uv_base = lut + cb_i * 17u + cr_i;
             int32_t acc_cb = 0, acc_cr = 0;
             for (uint32_t ry = 0u; ry < rows; ++ry) {
                 uint8_t *yp = req->y_plane + (y + ry) * st;
@@ -907,50 +924,53 @@ static void pcol_apply_lut17_to_yuv(ColorProcessReq *req) {
                     uint32_t yv = yp[xv];
                     uint32_t y_i = yv >> 4;
                     uint32_t y_f = (yv == 255u) ? 16u : (yv & 15u);
-                    uint32_t y_n = (y_i < 16u) ? (y_i + 1u) : 16u;
-
-                    /* 6-simplex tetrahedral interpolation in 17^3 YCbCr lattice */
-                    const uint8_t *c000 = &g_lut17_ycbcr[((y_i * 17u + cb_i) * 17u + cr_i) * 3u];
-                    const uint8_t *c111 = &g_lut17_ycbcr[((y_n * 17u + cb_n) * 17u + cr_n) * 3u];
-                    const uint8_t *ca, *cb_pt;
+                    /* A byte has index 0..15, so each +1 neighbor is in bounds. */
+                    const uint32_t *base = uv_base + y_i * 289u;
+                    uint32_t c000 = base[0], c111 = base[289 + 17 + 1];
+                    uint32_t ca, cb_pt;
                     uint32_t w1, w2, w3;
                     if (y_f >= cb_f) {
                         if (cb_f >= cr_f) {
-                            ca    = &g_lut17_ycbcr[((y_n * 17u + cb_i) * 17u + cr_i) * 3u];
-                            cb_pt = &g_lut17_ycbcr[((y_n * 17u + cb_n) * 17u + cr_i) * 3u];
+                            ca    = base[289];
+                            cb_pt = base[289 + 17];
                             w1 = y_f - cb_f; w2 = cb_f - cr_f; w3 = cr_f;
                         } else if (y_f >= cr_f) {
-                            ca    = &g_lut17_ycbcr[((y_n * 17u + cb_i) * 17u + cr_i) * 3u];
-                            cb_pt = &g_lut17_ycbcr[((y_n * 17u + cb_i) * 17u + cr_n) * 3u];
+                            ca    = base[289];
+                            cb_pt = base[289 + 1];
                             w1 = y_f - cr_f; w2 = cr_f - cb_f; w3 = cb_f;
                         } else {
-                            ca    = &g_lut17_ycbcr[((y_i * 17u + cb_i) * 17u + cr_n) * 3u];
-                            cb_pt = &g_lut17_ycbcr[((y_n * 17u + cb_i) * 17u + cr_n) * 3u];
+                            ca    = base[1];
+                            cb_pt = base[289 + 1];
                             w1 = cr_f - y_f; w2 = y_f - cb_f; w3 = cb_f;
                         }
                     } else {
                         if (cr_f >= cb_f) {
-                            ca    = &g_lut17_ycbcr[((y_i * 17u + cb_i) * 17u + cr_n) * 3u];
-                            cb_pt = &g_lut17_ycbcr[((y_i * 17u + cb_n) * 17u + cr_n) * 3u];
+                            ca    = base[1];
+                            cb_pt = base[17 + 1];
                             w1 = cr_f - cb_f; w2 = cb_f - y_f; w3 = y_f;
                         } else if (cr_f >= y_f) {
-                            ca    = &g_lut17_ycbcr[((y_i * 17u + cb_n) * 17u + cr_i) * 3u];
-                            cb_pt = &g_lut17_ycbcr[((y_i * 17u + cb_n) * 17u + cr_n) * 3u];
+                            ca    = base[17];
+                            cb_pt = base[17 + 1];
                             w1 = cb_f - cr_f; w2 = cr_f - y_f; w3 = y_f;
                         } else {
-                            ca    = &g_lut17_ycbcr[((y_i * 17u + cb_n) * 17u + cr_i) * 3u];
-                            cb_pt = &g_lut17_ycbcr[((y_n * 17u + cb_n) * 17u + cr_i) * 3u];
+                            ca    = base[17];
+                            cb_pt = base[289 + 17];
                             w1 = cb_f - y_f; w2 = y_f - cr_f; w3 = cr_f;
                         }
                     }
                     uint32_t w0 = 16u - (w1 + w2 + w3);
                     int32_t d = g_col_dither ? ((int32_t)brow[xv & 3u] >> dith_shift) : 0;
-                    int32_t yo  = ((int32_t)(w0 * c000[0] + w1 * ca[0] + w2 * cb_pt[0] + w3 * c111[0]) + 8 + d) >> 4;
-                    int32_t cbo = ((int32_t)(w0 * c000[1] + w1 * ca[1] + w2 * cb_pt[1] + w3 * c111[1]) + 8 + d) >> 4;
-                    int32_t cro = ((int32_t)(w0 * c000[2] + w1 * ca[2] + w2 * cb_pt[2] + w3 * c111[2]) + 8 + d) >> 4;
-                    yp[xv] = (uint8_t)col_clamp(yo, 0, 255);
-                    acc_cb += col_clamp(cbo, 0, 255);
-                    acc_cr += col_clamp(cro, 0, 255);
+                    /* Weights total 16. Each lane is <= 4080 + 15, with
+                     * no carry and no saturation needed after shifting. */
+                    uint32_t bias = (uint32_t)(8 + d);
+                    uint32_t yc = w0 * (c000 & 0x00FF00FFu) + w1 * (ca & 0x00FF00FFu)
+                                + w2 * (cb_pt & 0x00FF00FFu) + w3 * (c111 & 0x00FF00FFu)
+                                + bias * 0x10001u;
+                    uint32_t red = w0 * ((c000 >> 8) & 255u) + w1 * ((ca >> 8) & 255u)
+                                 + w2 * ((cb_pt >> 8) & 255u) + w3 * ((c111 >> 8) & 255u);
+                    yp[xv] = (uint8_t)(yc >> 4);
+                    acc_cb += (int32_t)(yc >> 20);
+                    acc_cr += (int32_t)((red + bias) >> 4);
                 }
             }
             int32_t sh_avg = (rows == 2u) ? 2 : 1;
@@ -1076,7 +1096,6 @@ static void pcol_rollback_all(const S5CoreApi *api) {
     api->hook_rollback_module(MOD_ID_P_COL_PBLUT);
     pcol_free_dual33(api);
     g_lut17_valid   = 0u;
-    g_lut17_is_rgb  = 0u;
     g_sd_cube_valid = 0u;
     g_sd_loaded_name[0] = '\0';
     g_col_engine    = 0u;
@@ -1114,6 +1133,13 @@ static int pcol_apply(const S5CoreApi *api, const CcState *st) {
 
     int want_color_lut = (st->color_engine_mode == 1u) ||
                          (st->color_engine_mode == 0u && slot > 0u);
+    /* Built-ins and SD reuse the same 17/33 buffers. A matching file name
+     * alone cannot prove the last SD lattice is still resident. */
+    if (slot != 16u || st->color_engine_mode != 0u) {
+        g_sd_cube_valid = 0u;
+        g_sd_last_err = S5_CUBE_OK;
+        if (api->cc_state) ((volatile CcState *)api->cc_state)->sd_lut_loaded = 0u;
+    }
     int want_lv = want_color_lut && !st->false_color_en;
     int any_active = (want_color_lut || st->sd_lut_active || st->playback_lut_fix ||
                       st->color_engine_mode > 0u || st->lut_hotkey || st->lut_dither_on);
@@ -1125,7 +1151,8 @@ static int pcol_apply(const S5CoreApi *api, const CcState *st) {
     /* Install LiveView 0x066AE6EC HLG + Apply hooks once when LUT/Color features are in use */
     if ((want_lv || st->playback_lut_fix || g_lv_applied || g_lv_pending_dis) && !g_lv_hooks_in) {
         int h1 = api->hook_patch_bl(MOD_ID_P_COL_LV, COL_LV_HLG_GATE_VA,   (uint32_t)(uintptr_t)&pcol_on_hlg_gate);
-        int h2 = api->hook_patch_bl(MOD_ID_P_COL_LV, COL_LV_APPLY_CALL_VA, (uint32_t)(uintptr_t)&pcol_on_lv_apply);
+        int h2 = h1 && api->hook_patch_bl(MOD_ID_P_COL_LV, COL_LV_APPLY_CALL_VA, (uint32_t)(uintptr_t)&pcol_on_lv_apply);
+        if (h1 && !h2) api->hook_rollback_module(MOD_ID_P_COL_LV);
         g_lv_hooks_in = (h1 && h2) ? 1u : 0u;
     }
 
@@ -1138,7 +1165,8 @@ static int pcol_apply(const S5CoreApi *api, const CcState *st) {
 
         if (st->color_engine_mode == 0u && slot == 16u) {
             /* D3: Stream-parse real SD .cube into 0x07202200 (9^3 0xBEEF) + 17^3 + optional 33^3! */
-            if (!g_sd_cube_valid || !pcol_str_eq(g_sd_loaded_name, st->sd_fname)) {
+            if (!g_sd_cube_valid || !g_lut17_valid || !g_lut17_is_rgb[g_lut17_idx] ||
+                !pcol_str_eq(g_sd_loaded_name, st->sd_fname)) {
                 (void)pcol_load_sd_cube(api, st);
             }
             if (g_sd_cube_valid && g_lut33_a_valid && g_lut33_a) {
@@ -1175,7 +1203,6 @@ static int pcol_apply(const S5CoreApi *api, const CcState *st) {
         }
     } else {
         g_lut17_valid  = 0u;
-        g_lut17_is_rgb = 0u;
         g_lut33_mode   = 0u;
         pcol_free_dual33(api);
         pcol_lv_sync(0);
@@ -1185,7 +1212,9 @@ static int pcol_apply(const S5CoreApi *api, const CcState *st) {
                   | (uint32_t)(g_sd_cube_valid  ? 2u : 0u)
                   | (uint32_t)(g_lut33_mode     ? 4u : 0u)
                   | (uint32_t)(g_sd_last_err    ? 8u : 0u);
-    api->report_status(S5_PID_COLOR, any_active ? S5_PSTAT_ACTIVE : S5_PSTAT_IDLE_OFF, 0u,
+    int missing = st->color_engine_mode == 0u && slot == 16u && !g_sd_cube_valid;
+    uint8_t state = missing ? S5_PSTAT_LOAD_ERROR : (any_active ? S5_PSTAT_ACTIVE : S5_PSTAT_IDLE_OFF);
+    api->report_status(S5_PID_COLOR, state, 0u,
                        g_col_bake_hits + g_col_frame_hits + g_lv_apply_hits + g_sd_load_hits,
                        g_col_engine, g_col_active_slot, aux2);
     return 1;
@@ -1228,8 +1257,9 @@ int s5_plugin_entry(const S5CoreApi *api, uint32_t cmd, void *arg) {
                 if (preview_slot > 0u && !st->false_color_en) {
                     if (!g_lv_hooks_in) {
                         int h1 = api->hook_patch_bl(MOD_ID_P_COL_LV, COL_LV_HLG_GATE_VA,   (uint32_t)(uintptr_t)&pcol_on_hlg_gate);
-                        int h2 = api->hook_patch_bl(MOD_ID_P_COL_LV, COL_LV_APPLY_CALL_VA, (uint32_t)(uintptr_t)&pcol_on_lv_apply);
-                        g_lv_hooks_in = (h1 && h2) ? 1u : 0u;
+                        int h2 = h1 && api->hook_patch_bl(MOD_ID_P_COL_LV, COL_LV_APPLY_CALL_VA, (uint32_t)(uintptr_t)&pcol_on_lv_apply);
+                        if (h1 && !h2) api->hook_rollback_module(MOD_ID_P_COL_LV);
+        g_lv_hooks_in = (h1 && h2) ? 1u : 0u;
                     }
                     int ok = pcol_pack_lv_beef9(st, preview_slot, 0u);
                     pcol_lv_sync(ok);
@@ -1247,13 +1277,19 @@ int s5_plugin_entry(const S5CoreApi *api, uint32_t cmd, void *arg) {
                 return st ? pcol_load_sd_cube(api, st) : 0;
             }
             if (req->subcmd == COL_CMD_PROCESS_YUV) {
+                if (!req->y_plane || !req->uv_plane || !req->width || !req->height ||
+                    (req->width & 1u) || (req->stride && req->stride < req->width) ||
+                    req->width > 6400u || req->height > 4400u || req->stride > 65535u) return 0;
+                if (g_col_engine == 0u && g_col_active_slot == 16u && !g_sd_cube_valid) return 0;
                 if (g_col_engine != 2u) {
                     if (g_lut33_mode && g_lut33_a && g_lut33_a_valid) {
                         pcol_apply_dual33_to_yuv(req);
                         g_col_frame_hits++;
                     } else if (g_lut17_valid) {
-                        if (g_lut17_is_rgb) pcol_apply_rgb17_to_yuv(req);
-                        else                pcol_apply_lut17_to_yuv(req);
+                        uint8_t idx = g_lut17_idx;
+                        __asm__ volatile("dmb sy" ::: "memory");
+                        if (g_lut17_is_rgb[idx]) pcol_apply_rgb17_to_yuv(req, g_lut17_buf[idx].rgb);
+                        else pcol_apply_lut17_to_yuv(req, g_lut17_buf[idx].yuv);
                         g_col_frame_hits++;
                     }
                 }

@@ -515,7 +515,7 @@ static void cc_state_to_disk(const volatile CcState *st, CcDiskCfg *cfg) {
     cfg->af_cdnn_sd_en      = st->af_cdnn_sd_en;
     cfg->hhrs_mode          = st->hhrs_mode;
     cfg->hhrs_ext_exp       = st->hhrs_ext_exp;
-    cfg->burst_es_mode      = (uint8_t)((st->burst_es_mode & 3u) |
+    cfg->burst_es_mode      = (uint8_t)((st->burst_es_mode & 0x0Fu) |
                                         ((st->burst_hplus_dial2 ? 1u : 0u) << 4) |
                                         ((st->burst_bracket_fast ? 1u : 0u) << 5));
     cfg->livend_mode        = st->livend_mode;
@@ -598,7 +598,7 @@ static void cc_disk_to_state(const CcDiskCfg *cfg, volatile CcState *st) {
     st->af_cdnn_sd_en      = cfg->af_cdnn_sd_en % 11u;
     st->hhrs_mode          = cfg->hhrs_mode ? 1u : 0u;
     st->hhrs_ext_exp       = cfg->hhrs_ext_exp ? 1u : 0u;
-    st->burst_es_mode      = (cfg->burst_es_mode & 3u) % 3u;
+    st->burst_es_mode      = (cfg->burst_es_mode & 0x0Fu) % 5u;
     st->burst_hplus_dial2  = (cfg->burst_es_mode & (1u << 4)) ? 1u : 0u;
     st->burst_bracket_fast = (cfg->burst_es_mode & (1u << 5)) ? 1u : 0u;
     st->livend_mode        = cfg->livend_mode % 5u;
@@ -808,6 +808,7 @@ static void cc_reset_all_factory(volatile CcState *st) {
     e->lut_follow_style = 0u; e->lut_fav_only = 0u; e->lut_max_cap_hi = 0u;
     e->hdrgm_ev = 0u; e->wm_mode = 0u; e->wm_half_frame = 0u; e->wm_pose_auto = 0u;
     e->flash_fn2_preview = 0u; e->cleansd_priv = 0u; e->debug_log_en = 0u;
+    s5_diag_set_enabled(0u);
     e->flare_mode = 0u; e->pbbatch_en = 0u;
     uint8_t mask_keep = 0xFFu;
     uint8_t theme_keep = st->theme;
@@ -1097,7 +1098,7 @@ static void cc_adjust_item(volatile CcState *st, uint8_t page, uint8_t row, int 
             case 0u: st->hhrs_mode          ^= 1u; break;
             case 1u: st->hhrs_ext_exp       ^= 1u; break;
             case 2u: st->burst_hplus_dial2  ^= 1u; break;
-            case 3u: st->burst_es_mode       = (uint8_t)((st->burst_es_mode  + 3 + step) % 3); break;
+            case 3u: st->burst_es_mode       = (uint8_t)((st->burst_es_mode  + 5 + step) % 5); break;
             case 4u: st->burst_afc_mode      = (uint8_t)((st->burst_afc_mode + 3 + step) % 3); break;
             case 5u: st->burst_bracket_fast ^= 1u; break;
             case 6u: st->burst_eshut_sound  ^= 1u; break;
@@ -1146,8 +1147,13 @@ static void cc_adjust_item(volatile CcState *st, uint8_t page, uint8_t row, int 
                         st->lut_slot = 16u;
                         st->color_engine_mode = 0u;
                     } else {
-                        st->sd_lut_active ^= 1u;
+                        return; /* No SD entry to scroll to. */
                     }
+                }
+                if (!st->sd_lut_active && st->lut_slot == 16u) st->lut_slot = 0u;
+                if (st->lut_style_bind) {
+                    uint8_t idx = s5_style_to_map_idx(*(const volatile uint8_t *)(uintptr_t)CC_VA_PHOTO_STYLE);
+                    st->style_lut_map[idx] = st->lut_slot;
                 }
                 break;
             case 3u: st->lut_strength_idx  = (uint8_t)((st->lut_strength_idx + 4 + step) % 4); break;
@@ -1173,8 +1179,10 @@ static void cc_adjust_item(volatile CcState *st, uint8_t page, uint8_t row, int 
             case 0u:
                 st->live_photo_mode ^= 1u;
                 st->toast_code = st->live_photo_mode ? 4u : 0u;
-                st->toast_ticks = 90u;
-                break;
+                st->toast_ticks = st->live_photo_mode ? 90u : 0u;
+                cc_apply_for_item(st, page, row);
+                cc_trigger_ui_redraw();
+                return; /* RAM-only toggle */
             case 1u: st->live_photo_format = (uint8_t)((st->live_photo_format + 3 + step) % 3); break;
             case 2u: st->fmtfac_hsp_heic  ^= 1u; break;
             case 3u: st->fmtfac_rw2_s5m2  ^= 1u; break;
@@ -1269,10 +1277,17 @@ static void cc_adjust_item(volatile CcState *st, uint8_t page, uint8_t row, int 
             g_cached_ui_valid = 0u;
             return;
         } else if (row == 10u) {
-            (void)cc_load_cfg_from_sd(st);
-            s5p3_ext_load_from_kv();
-            st->toast_code = 5u;
+            if (cc_load_cfg_from_sd(st)) {
+                st->dirty = g_pending_autosave = 0u;
+                s5p3_ext_load_from_kv();
+                cc_apply_all_plugins(st);
+                st->toast_code = 5u;
+            } else {
+                st->toast_code = 10u;
+            }
             st->toast_ticks = 90u;
+            cc_trigger_ui_redraw();
+            return;
         } else if (row == 11u) {
             g_reset_confirm_btn = 0u;
             st->visible = CC_VIS_RESET_CONF;
@@ -1323,7 +1338,8 @@ static void cc_switch_page(volatile CcState *st, int dir) {
 static uint32_t cc_p3_collect_items(int8_t slot, uint8_t out_idx[16]) {
     uint32_t n = 0u;
     if (slot < 0) return 0u;
-    for (uint32_t i = 0u; i < S5P3_UI_MAX_ITEMS && n < 16u; ++i) {
+    if (!g_p3_items) return 0u;
+    for (uint32_t i = 0u; i < g_p3_ui_item_cap && n < 16u; ++i) {
         if (!g_p3_items[i].used || g_p3_items[i].owner != slot) continue;
         if (g_p3_items[i].spec.is_visible && !g_p3_items[i].spec.is_visible(g_p3_items[i].spec.ctx)) continue;
         out_idx[n++] = (uint8_t)i;
@@ -1332,7 +1348,7 @@ static uint32_t cc_p3_collect_items(int8_t slot, uint8_t out_idx[16]) {
 }
 
 static void cc_p3_invoke_item(uint8_t item_idx, int dir) {
-    if (item_idx >= S5P3_UI_MAX_ITEMS || !g_p3_items[item_idx].used) return;
+    if (!g_p3_items || item_idx >= g_p3_ui_item_cap || !g_p3_items[item_idx].used) return;
     const S5P3UiItem *it = &g_p3_items[item_idx];
     const S5P3UiItemSpec *sp = &it->spec;
     int32_t prev_owner = g_p3_cur_owner;
@@ -1466,6 +1482,7 @@ static void cc_on_raw_input(uint32_t source, const uint32_t *state) {
         if (g_pending_ext_save) {
             g_pending_ext_save = 0u;
             if (s5_ext_state()->dirty) (void)s5p3_ext_save_to_kv();
+            else if (g_p3_kv_dirty) (void)p3_kv_flush();
         }
         if (g_pending_lutf_save) {
             g_pending_lutf_save = 0u;
@@ -2567,7 +2584,7 @@ static void cc_get_item_text_ex(const volatile CcState *st, uint8_t page, uint8_
     const char *const *k_af_trk = en ? k_af_trk_en : k_af_trk_zh;
     static const char *const k_vidmenu_zh[4]   = { "仅官方", "仅收藏", "智能全显", "电影精选" };
     const char *const *k_vidmenu = en ? k_vidmenu_en : k_vidmenu_zh;
-    static const char *const k_es_bst_zh[3]    = { "关", "均衡", "极速" };
+    static const char *const k_es_bst_zh[5]    = { "关", "均衡14b", "极速14b", "电快12b", "机EFC+电12b" };
     const char *const *k_es_bst = en ? k_es_bst_en : k_es_bst_zh;
     static const char *const k_afc_bst_zh[3]   = { "关", "均衡", "极速" };
     const char *const *k_afc_bst = en ? k_afc_bst_en : k_afc_bst_zh;
@@ -2701,7 +2718,7 @@ static void cc_get_item_text_ex(const volatile CcState *st, uint8_t page, uint8_
             case 0u: val = k_off_on[st->hhrs_mode]; is_on = st->hhrs_mode; break;
             case 1u: val = k_off_on[st->hhrs_ext_exp]; is_on = st->hhrs_ext_exp; break;
             case 2u: val = k_off_on[st->burst_hplus_dial2]; is_on = st->burst_hplus_dial2; break;
-            case 3u: val = k_es_bst[st->burst_es_mode % 3u]; is_on = st->burst_es_mode > 0u; break;
+            case 3u: val = k_es_bst[st->burst_es_mode % 5u]; is_on = st->burst_es_mode > 0u; break;
             case 4u: val = k_afc_bst[st->burst_afc_mode % 3u]; is_on = st->burst_afc_mode > 0u; break;
             case 5u: val = k_off_on[st->burst_bracket_fast]; is_on = st->burst_bracket_fast; break;
             case 6u: val = k_es_sfx[st->burst_eshut_sound ? 1u : 0u]; is_on = st->burst_eshut_sound; break;
@@ -3643,6 +3660,7 @@ static void cc_render_menu(volatile CcState *st, int32_t sw, int32_t sh) {
         else if (st->toast_code == 3u) msg = en ? "All hooks rolled back to stock" : "已原子撤销全部修改，恢复原厂";
         else if (st->toast_code == 4u) msg = en ? "Live Photo ON · Resets on reboot" : "实况模式已开启，重启自动关闭";
         else if (st->toast_code == 5u) msg = en ? "Config reloaded from SD card" : "已从SD卡重新载入配置";
+        else if (st->toast_code == 10u) msg = en ? "Config reload failed" : "配置载入失败";
         else if (st->toast_code == 6u) msg = en ? "S5P3 plugin list refreshed" : "S5P3插件列表已刷新";
         else if (st->toast_code == 7u) msg = en ? "Flushed S5_DK.LOG to SD card" : "已尝试刷写 S5_DK.LOG 到SD卡";
         else if (st->toast_code == 8u) msg = en ? "Whitelist CleanSD requested" : "已发起白名单安全清理请求";

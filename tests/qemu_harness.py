@@ -8,6 +8,7 @@ Loads decrypted firmware partitions into low physical RAM and configures an ARMv
 
 from __future__ import annotations
 
+import os
 import hashlib
 import json
 import re
@@ -19,6 +20,11 @@ import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Explicit opt-in for an isolated build retaining factory signature checks.
+STOCK_BASE = os.environ.get("S5_TEST_STOCK_BASE") == "1"
+BASE_FOLDER = "stock_ecdsa" if STOCK_BASE else "permanent_ecdsa"
+BASE_VARIANT = 1 if STOCK_BASE else 2
 
 # Pre-assembled ARMv7-A MMU enable stub (56 bytes)
 MMU_INIT_CODE = bytes.fromhex(
@@ -44,7 +50,11 @@ PARSE, OPEN, READ, WRITE, CLOSE, SEEK = (
 )
 COMMIT, ISP, GET_DESC, AVIO_SET_WFM = 0x0683291C, 0x066AE6BC, 0x87864ACC, 0x0678DA82
 ORIG_REAR_TOUCH, UI_RELEASE_MSG = 0x0686697C, 0x067F0DD0
-CEVA_IS_RUNNING, CEVA_STOP, CEVA_START = 0x067977B6, 0x067977BC, 0x067976FA
+CEVA_STATE_VA = 0x08D30E54
+CEVA_IS_RUNNING, CEVA_STOP, CEVA_START, CEVA_LOAD = 0x067977B6, 0x067977BC, 0x067976FA, 0x0679782C
+RTOS_DLY_TSK, BURST_BITDEPTH_FN, BURST_AFC_LV_FN = 0x066C23E8, 0x06520828, 0x064A8150
+SAFEFMT_REFRESH_FN, SAFEFMT_RELEASE_FN, FS_RMDIR_FN = 0x063EA1EA, 0x063EA800, 0x065C6CFC
+FS_FIND1_FN, FS_FINDC_FN, FS_UNLINK_FN = 0x065D3C72, 0x065D3D62, 0x065C6CD2
 EGL_GET_THR, VG_GET_CTX = 0x064C0D32, 0x065DAAB4
 VG_FLUSH, VG_FINISH, VG_GET_ERROR = 0x065D92A2, 0x065D92CA, 0x065D92F2
 EGL_QUERY_SURF = 0x064C2180
@@ -380,6 +390,13 @@ class S5QemuHarness:
         self.cdnn_loads: list[list[int]] = []
         self.ceva_events: list[str] = []
         self.ceva_running = True
+        self.ceva_loaded = True
+        self.dly_calls: list[int] = []
+        self.stock_bitdepth = 14
+        self.stock_afc_lv = 1
+        self.safefmt_refreshes = []
+        self.safefmt_releases = []
+        self.safefmt_rmdirs = []
         self.egl_api = 0x30A1  # EGL_OPENVG_API
         self.vg_ctx = 0x11112222
         self.vg_finish_calls = 0
@@ -403,7 +420,7 @@ class S5QemuHarness:
         self.e = self.emu.__enter__()
         for addr in [RET, UI_ENTRY + 4, RAW_DISPATCH, PARSE, OPEN, READ, WRITE, CLOSE, SEEK,
                      COMMIT, ISP, GET_DESC, AVIO_SET_WFM, ORIG_REAR_TOUCH, UI_RELEASE_MSG, 0x068099B6,
-                     CEVA_IS_RUNNING, CEVA_STOP, CEVA_START, EGL_GET_THR, VG_GET_CTX,
+                     CEVA_IS_RUNNING, CEVA_STOP, CEVA_START, CEVA_LOAD, RTOS_DLY_TSK, BURST_BITDEPTH_FN, BURST_AFC_LV_FN, SAFEFMT_REFRESH_FN, SAFEFMT_RELEASE_FN, FS_RMDIR_FN, FS_FIND1_FN, FS_FINDC_FN, FS_UNLINK_FN, EGL_GET_THR, VG_GET_CTX,
                      VG_FLUSH, VG_FINISH, VG_GET_ERROR, EGL_QUERY_SURF,
                      VG_GETI, VG_SETI, VG_SETFV, VG_CLEAR,
                      VG_CREATE_IMG, VG_DESTROY_IMG, VG_SUBDATA, VG_SET_PIXELS, VG_WRITE_PIXELS] + QUERIES:
@@ -429,6 +446,7 @@ class S5QemuHarness:
         # Seed default V-Log photo style & slot1 pointer
         self.e.write_mem(0x08CC1864, b"\x0b")
         self.e.write_mem(0x08A9D480, struct.pack("<I", 0x062B6C00))
+        self.e.write_mem(CEVA_STATE_VA, bytes([1, 0, 1, 1]))
         return self
 
     def __exit__(self, *args) -> None:
@@ -459,6 +477,12 @@ class S5QemuHarness:
             raise AssertionError(f"ARM exception vector 0x{pc:x} pc=0x{e.read_reg('pc'):x} lr=0x{e.read_reg('lr'):x}")
         if pc in QUERIES:
             self.ret(0)
+        elif pc == 0x066F9BE0:  # Stock builder stub, let the plugin post-hook execute
+            self.ret()
+        elif pc == 0x064A7FFA:
+            self.ret(self.burst_wait)
+        elif pc == 0x0671F970:
+            self.ret(37)
         elif pc == RAW_DISPATCH:
             src, ptr = e.read_reg(0), e.read_reg(1)
             self.forwarded.append({"source": src, "ptr": hex(ptr), "loaded": e.read_mem(TABLE_ADDR + 8, 1)[0]})
@@ -501,11 +525,85 @@ class S5QemuHarness:
         elif pc == CEVA_STOP:
             self.ceva_events.append("stop")
             self.ceva_running = False
+            self.ceva_loaded = False
+            e.write_mem(CEVA_STATE_VA, bytes([0, 0, 0, 0]))
             self.ret(0)
         elif pc == CEVA_START:
             self.ceva_events.append("start")
             self.ceva_running = True
+            self.ceva_loaded = False
+            e.write_mem(CEVA_STATE_VA, bytes([1, 0, 0, 0]))
             self.ret(0)
+        elif pc == CEVA_LOAD:
+            self.ceva_events.append("load")
+            self.ceva_loaded = True
+            e.write_mem(CEVA_STATE_VA + 2, bytes([1, 1]))
+            self.ret(0)
+        elif pc == RTOS_DLY_TSK:
+            self.dly_calls.append(e.read_reg(0))
+            self.ret(0)
+        elif pc == BURST_BITDEPTH_FN:
+            self.ret(self.stock_bitdepth)
+        elif pc == BURST_AFC_LV_FN:
+            self.ret(self.stock_afc_lv)
+        elif pc == SAFEFMT_REFRESH_FN:
+            self.safefmt_refreshes.append(e.read_reg(0))
+            self.ret(0)
+        elif pc == SAFEFMT_RELEASE_FN:
+            self.safefmt_releases.append(e.read_reg(0))
+            self.ret(0)
+        elif pc == FS_RMDIR_FN:
+            self.safefmt_rmdirs.append(self.read_cstr(e.read_reg(0)))
+            self.ret(0)
+        elif pc == FS_UNLINK_FN:
+            path = self.read_cstr(e.read_reg(0))
+            if path in self.files:
+                del self.files[path]
+                self.ret(0)
+            else:
+                self.ret(0xFFFFFFFF)
+        elif pc == FS_FINDC_FN:
+            self.ret(0)
+        elif pc == FS_FIND1_FN:
+            # drv=r0 (0=A:, 1=B:), spec=r1 ({pattern, flags, max_count, reserved, cb, cb_ctx})
+            drv = e.read_reg(0)
+            spec_va = e.read_reg(1)
+            pat_va, _, _, _, cb_va, cb_ctx = struct.unpack("<IHHIII", e.read_mem(spec_va, 20))
+            rel_pat = self.read_cstr(pat_va)
+            prefix = ("A:" if drv in (0, 1) else "B:") + rel_pat.replace("*.*", "")
+            if not prefix.endswith("\\"):
+                prefix += "\\"
+            # Collect immediate child files and subdirs under prefix from self.files
+            seen_dirs = set()
+            entries = []
+            for k in sorted(list(self.files.keys())):
+                if k.upper().startswith(prefix.upper()):
+                    rest = k[len(prefix):]
+                    if "\\" in rest:
+                        sub = rest.split("\\", 1)[0]
+                        if sub.upper() not in seen_dirs:
+                            seen_dirs.add(sub.upper())
+                            entries.append((sub, 0x10))
+                    elif rest:
+                        entries.append((rest, 0x20))
+            # Save caller regs before nested callback invocation
+            saved_regs = {r: e.read_reg(r) for r in list(range(13)) + ["sp", "lr", "cpsr"]}
+            raw_va = 0x08E00800
+            info_va = 0x08E008A0
+            e.write_mem(info_va, struct.pack("<II", 0, cb_ctx))
+            for nm, attr in entries:
+                raw128 = bytearray(128)
+                nm_b = nm.encode("ascii", "ignore")[:47]
+                raw128[0x0D:0x0D + len(nm_b)] = nm_b
+                struct.pack_into("<I", raw128, 0x58, attr)
+                e.write_mem(raw_va, bytes(raw128))
+                nested_sp = (saved_regs["sp"] - 0x400) & ~7
+                keep = self.call(cb_va, raw_va, info_va, sp=nested_sp)
+                if keep == 0:
+                    break
+            for r, v in saved_regs.items():
+                e.write_reg(r, v)
+            self.ret(0xA508)
         elif pc == EGL_GET_THR:
             e.write_mem(EGL_THR_STATE_VA, struct.pack("<4I", 0, 0, self.egl_api, 0))
             self.ret(EGL_THR_STATE_VA)
@@ -612,14 +710,15 @@ class S5QemuHarness:
         else:
             raise AssertionError(f"Unhandled breakpoint 0x{pc:x}")
 
-    def call(self, entry: int, *args: int, timeout: float = 30.0) -> int:
+    def call(self, entry: int, *args: int, timeout: float = 30.0, sp: int | None = None) -> int:
         e = self.e
+        target_sp = STACK if sp is None else sp
         saved = [0x12340000 + 0x101 * i for i in range(8)]
         for r, val in zip(range(4, 12), saved):
             e.write_reg(r, val)
         for r, val in enumerate(args):
             e.write_reg(r, val)
-        e.write_reg("sp", STACK)
+        e.write_reg("sp", target_sp)
         e.write_reg("lr", RET | 1)
         e.write_reg("cpsr", 0x600001D3)
         self.jump(entry | 1)
@@ -636,7 +735,7 @@ class S5QemuHarness:
             assert stop.startswith(("T05", "S05")), stop
             self.handle(pc)
             hits += 1
-        assert e.read_reg("sp") == STACK, "SP corrupted"
+        assert e.read_reg("sp") == target_sp, "SP corrupted"
         assert [e.read_reg(i) for i in range(4, 12)] == saved, "Callee-saved registers corrupted"
         ret = e.read_reg(0)
         self.calls.append({"entry": hex(entry), "ret": ret, "hits": hits})

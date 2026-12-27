@@ -62,9 +62,9 @@ def rgb565_row_to_rgba(raw: bytes) -> bytes:
 
 
 def capture_in_qemu() -> None:
-    from qemu_harness import S5QemuHarness, STATE_ADDR, TABLE_ADDR  # noqa: E402
+    from qemu_harness import BASE_FOLDER, S5QemuHarness, STATE_ADDR, TABLE_ADDR  # noqa: E402
 
-    build_dir = REPO_ROOT / "build" / "permanent_ecdsa"
+    build_dir = REPO_ROOT / "build" / BASE_FOLDER
     out_dir = CAP_DIR / "emu"
     out_dir.mkdir(parents=True, exist_ok=True)
 

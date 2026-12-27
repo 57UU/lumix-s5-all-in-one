@@ -415,8 +415,8 @@ typedef struct {
 _Static_assert(sizeof(S5P3Ledger) <= 0x1000u, "S5P3Ledger fits in 4 KiB");
 
 /* Observable S5P3 Dynamic UI Registration Table (compact, zero malloc) */
-#define S5P3_UI_MAX_ITEMS 32u
-#define S5P3_UI_MAX_PAGES 12u
+#define S5P3_UI_MAX_ITEMS 128u
+#define S5P3_UI_MAX_PAGES 24u
 #define S5P3_UI_MAX_HUDS  8u
 
 #endif /* S5_P3_ABI_H */

@@ -61,7 +61,7 @@ typedef struct {
     /* Page 2: Photo & Computational (S5_PHOTO.S5P) */
     uint8_t  hhrs_mode;          /* +0x1B: 0=off, 1=Handheld 96MP 0x501 8-frame */
     uint8_t  hhrs_ext_exp;       /* +0x1C: 0=off, 1=60s + ISO 204800 / Auto 51200 */
-    uint8_t  burst_es_mode;      /* +0x1D: 0=off, 1=Balanced(wait1), 2=Max(wait0) */
+    uint8_t  burst_es_mode;      /* +0x1D: 0=off, 1=Bal14b, 2=Max14b, 3=E12bFast, 4=MechEFCMax+E12b */
     uint8_t  livend_mode;        /* +0x1E: 0=off, 1=ND2, 2=ND4, 3=ND8, 4=ND16 */
     uint8_t  timelapse_ae;       /* +0x1F: 0=off, 1=30s AE priority */
     uint8_t  dualiso_mode;       /* +0x20: 0=auto, 1=lock low, 2=lock high */
@@ -180,7 +180,7 @@ typedef struct {
     uint8_t  af_cdnn_sd_en;      /* +0x18 */
     uint8_t  hhrs_mode;          /* +0x19 */
     uint8_t  hhrs_ext_exp;       /* +0x1A */
-    uint8_t  burst_es_mode;      /* +0x1B: bits[1:0]=es_burst(0..2), bit4=hplus_dial2, bit5=bracket_fast */
+    uint8_t  burst_es_mode;      /* +0x1B: bits[3:0]=es_burst(0..4), bit4=hplus_dial2, bit5=bracket_fast */
     uint8_t  livend_mode;        /* +0x1C */
     uint8_t  timelapse_ae;       /* +0x1D */
     uint8_t  dualiso_mode;       /* +0x1E */

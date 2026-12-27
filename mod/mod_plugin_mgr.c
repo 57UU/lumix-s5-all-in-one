@@ -112,7 +112,7 @@ static uint32_t pmgr_fs_read_dma(uint32_t fd, uint8_t *io, uint32_t len) {
     if (p_read(fd, io, 0u, len, 0u, stat) != 0u)
         return 0u;
     mod_dcache_clean_inv((uint32_t)(uintptr_t)io, len);
-    return stat[1];
+    return stat[1] <= len ? stat[1] : 0u;
 }
 
 static volatile uint32_t g_pmgr_io_lock = 0u;
@@ -177,7 +177,7 @@ static int pmgr_api_fs_read_file(const char *path, uint8_t *dst, uint32_t max_le
 }
 
 static int pmgr_api_fs_write_file(const char *path, const uint8_t *src, uint32_t len) {
-    if (!path || !src || len == 0u) return 0;
+    if (mod_write_path_forbidden(path) || !src || len == 0u) return 0;
     pmgr_fs_parse_fn p_parse = (pmgr_fs_parse_fn)(uintptr_t)PMGR_FN_FS_PARSE;
     pmgr_fs_open_fn  p_open  = (pmgr_fs_open_fn)(uintptr_t)PMGR_FN_FS_OPEN;
     pmgr_fs_write_fn p_write = (pmgr_fs_write_fn)(uintptr_t)PMGR_FN_FS_WRITE;
@@ -217,7 +217,7 @@ static int pmgr_api_fs_write_file(const char *path, const uint8_t *src, uint32_t
 }
 
 static int pmgr_api_fs_unlink(const char *path) {
-    if (!path) return -1;
+    if (mod_write_path_forbidden(path)) return -1;
     return ((pmgr_fs_unlink_fn)(uintptr_t)PMGR_FN_FS_UNLINK)(path);
 }
 
@@ -245,12 +245,24 @@ static int pmgr_dir_fw_cb(const uint8_t *raw128, const uintptr_t *info) {
     PmgrDirEntry ent;
     const char *src = (const char *)(raw128 + 0x0Du);
     const char *base = src;
-    for (uint32_t i = 0u; i < 63u && src[i]; ++i) {
-        if (src[i] == '\\' || src[i] == '/') base = src + i + 1u;
+    /* The name field ends where the size starts. Never read metadata as
+     * pathname bytes, and never pass truncated names to destructive users. */
+    const char *end = (const char *)raw128 + 0x50u;
+    const char *q = src;
+    while (q < end && *q) {
+        if (*q == '\\' || *q == '/') base = q + 1;
+        ++q;
     }
-    if (!base[0]) base = (const char *)raw128;
+    if (q == end) return 1;
+    if (q == src) {
+        base = (const char *)raw128;
+        q = base;
+        while (q < src && *q) ++q;
+        if (q == src) return 1;
+    }
+    if (q == base || (uint32_t)(q - base) >= sizeof(ent.name)) return 1;
     uint32_t n = 0u;
-    while (n + 1u < 64u && base[n]) { ent.name[n] = base[n]; n++; }
+    while (base < q) ent.name[n++] = *base++;
     ent.name[n] = '\0';
     if (!ent.name[0] || (ent.name[0] == '.' && (!ent.name[1] || (ent.name[1] == '.' && !ent.name[2]))))
         return 1;
@@ -272,8 +284,8 @@ static int pmgr_api_fs_dir_list(const char *dir_path, int (*cb)(const void *entr
         return -1;
     char pat[64];
     uint32_t len = 0u;
-    while (dir_path[len] && len < 58u) { pat[len] = dir_path[len]; len++; }
-    if (len == 0u) return -1;
+    while (len < 58u && dir_path[len]) { pat[len] = dir_path[len]; len++; }
+    if (len == 0u || dir_path[len]) return -1;
     if (pat[len - 1u] != '\\') pat[len++] = '\\';
     pat[len++] = '*'; pat[len++] = '.'; pat[len++] = '*'; pat[len] = '\0';
 

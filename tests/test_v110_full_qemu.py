@@ -23,6 +23,7 @@ A:\\S5_MODS\\*.S5P plugins end-to-end inside QEMU with dual-alias MMU:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import struct
 import sys
@@ -31,6 +32,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tests"))
 
+from qemu_harness import BASE_FOLDER, BASE_VARIANT
 from qemu_harness import S5QemuHarness, STATE_ADDR, TABLE_ADDR  # noqa: E402
 
 BASE_ID_STATIC = 0x070FBFC0
@@ -55,28 +57,33 @@ def run_suite() -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # Check static BaseIdentity in unified S5___V30.bin base
-    for label, expected_var in (("permanent_ecdsa", 2),):
+    for label, expected_var in ((BASE_FOLDER, BASE_VARIANT),):
         prog = (REPO_ROOT / "build" / label / "03_program.bin").read_bytes()
         off = BASE_ID_STATIC - 0x06280000
         magic, abi, ver, var, caps = struct.unpack_from("<5I", prog, off)
         tag = prog[off + 32:off + 56].split(b"\x00", 1)[0].decode("ascii")
         assert magic == S5_BASE_MAGIC, f"{label} missing S5BV magic"
         assert abi == 4, f"{label} ABI mismatch: {abi}"
-        assert ver == 0x00010200, f"{label} version mismatch: {ver:#x}"
+        assert ver == 0x00010201, f"{label} version mismatch: {ver:#x}"
         assert var == expected_var, f"{label} variant mismatch: {var}"
         assert caps == 0x0F, f"{label} caps mismatch: {caps:#x}"
         results[f"base_identity_{label}"] = {"passed": True, "tag": tag, "abi": abi, "variant": var}
 
-    build_dir = REPO_ROOT / "build" / "permanent_ecdsa"
+    build_dir = REPO_ROOT / "build" / BASE_FOLDER
     with S5QemuHarness(build_dir, out_dir / "run1") as h:
         # 1. Boot with NO S5_CC.CFG -> verify Default ALL-OFF + all 8 .S5P plugins loaded
+        h.e.write_mem(TABLE_ADDR + 0x40, struct.pack("<I", 1))
+        assert h.open_control_center() == 0
+        assert h.e.read_mem(TABLE_ADDR, 4) == bytes(4)
+        h.e.write_mem(TABLE_ADDR + 0x40, bytes(4))
+        results["loader_busy_native_fallback"] = {"passed": True}
         h.ready_drive(0, True)
         h.physical_key(mask=8)
         assert h.e.read_mem(TABLE_ADDR + 8, 1)[0] == 1, "Core S5_MOD.BIN failed to load"
         assert struct.unpack("<I", h.e.read_mem(TABLE_ADDR + 4, 4))[0] == 4, "ABI v4 expected"
 
         live_magic, live_abi, live_ver, live_var = struct.unpack("<4I", h.e.read_mem(BASE_ID_LIVE, 16))
-        assert (live_magic, live_abi, live_ver, live_var) == (S5_BASE_MAGIC, 4, 0x00010200, 2)
+        assert (live_magic, live_abi, live_ver, live_var) == (S5_BASE_MAGIC, 4, 0x00010201, BASE_VARIANT)
 
         active_plugins = h.state_byte(0x55)
         active_hooks = struct.unpack("<H", h.e.read_mem(STATE_ADDR + 0x56, 2))[0]
@@ -87,7 +94,7 @@ def run_suite() -> dict:
         for pid in range(8):
             rec = h.e.read_mem(PLUGIN_STAT + pid * 44, 44)
             loaded, enabled, st_code, _rc, ver_u32 = struct.unpack_from("<4BI", rec, 0)
-            assert loaded == 1 and enabled == 1 and st_code == 1 and ver_u32 == 0x00010200, (
+            assert loaded == 1 and enabled == 1 and st_code == 1 and ver_u32 == 0x00010201, (
                 f"Plugin {pid} clean boot state bad: {(loaded, enabled, st_code, hex(ver_u32))}"
             )
         results["default_all_off_and_8_plugins_loaded"] = {
@@ -95,6 +102,21 @@ def run_suite() -> dict:
             "loaded_plugins": active_plugins,
             "active_hooks_on_boot": active_hooks,
         }
+
+        # A bad card must leave defaults and the file untouched, including dirty state.
+        assert h.open_control_center() == 1
+        h.files["A:\\S5_CC.CFG"] = bytes(128)
+        h.e.write_mem(STATE_ADDR + 5, bytes([7, 10]))
+        h.gui_key(7)
+        assert h.state_byte(0x52) == 10 and h.state_byte(0x0B) == 0
+        h.e.write_mem(STATE_ADDR + 5, bytes([4, 0]))
+        h.gui_key(7)
+        assert h.state_byte(0x2F) == 1 and h.state_byte(0x0B) == 0
+        h.gui_key(7)
+        assert h.state_byte(0x2F) == 0 and h.state_byte(0x53) == 0
+        assert h.files.pop("A:\\S5_CC.CFG") == bytes(128)
+        h.e.write_mem(STATE_ADDR + 4, bytes(3))
+        results["corrupt_reload_and_ram_only_live"] = {"passed": True}
 
         # 2. Open Control Center & test REAL S5 Front/Rear Dual Dials + Key-Release Filter + DISP Help Popup + Half-Press Shutter Instant Exit!
         assert h.open_control_center() == 1
@@ -164,6 +186,21 @@ def run_suite() -> dict:
 
         # Page 0: verify video_unlock (row 0) does NOT touch 0x068261B6 until standalone video_unlimit_rec (row 1) is enabled!
         h.e.write_mem(STATE_ADDR + 0x06, bytes([0]))
+        # A native PAL list may include non-default flags. Preserve every byte,
+        # and relinquish ownership if the native menu replaced it independently.
+        live_va = 0x08A6836C
+        original = h.e.read_mem(live_va, 744)
+        pal = struct.pack("<HHI", 0x93, 0x0101, 17) + bytes(736)
+        h.e.write_mem(live_va, pal)
+        h.gui_key(7)
+        assert h.e.read_mem(live_va, 744) != pal
+        h.gui_key(7)
+        assert h.e.read_mem(live_va, 744) == pal
+        h.gui_key(7)
+        h.e.write_mem(live_va, original)
+        h.gui_key(7)
+        assert h.e.read_mem(live_va, 744) == original
+        results["pal_live_list_restore_and_native_replacement"] = {"passed": True}
         h.gui_key(7)  # row 0: video_unlock = 1
         assert struct.unpack("<H", h.e.read_mem(0x068261B6, 2))[0] == 0x4628, "video_unlock wrongly unlocked 30m limit!"
         # Now enable standalone video_unlimit_rec (row 1) + 3K OG (row 2), True 24p (row 3), ALL-I (row 5), Cinema (row 11), 3D NR (row 12), Menu Mode (row 13)
@@ -234,6 +271,17 @@ def run_suite() -> dict:
         h.gui_key(6)  # Down -> cursor 1
         h.gui_key(10) # BACK cancels without mutating value
         assert h.state_byte(0x04) == 1 and h.state_byte(0x1A) == 0, "CC_VIS_PICKER cancel mutated value!"
+        # Simulate a conflicting window hook in emulator RAM only.
+        original = h.e.read_mem(0x06702CBE, 4)
+        h.e.write_mem(0x06702CBE, bytes(4))
+        h.gui_key(4)
+        assert h.e.read_mem(PLUGIN_STAT+44+2, 1) == bytes([4])
+        assert h.e.read_mem(0x067F3720, 4) == bytes.fromhex("75f71efb")
+        assert h.e.read_mem(0x08AA7B70, 1) == bytes([1])
+        h.e.write_mem(0x06702CBE, original)
+        h.gui_key(3)
+        assert h.state_byte(0x1A) == 0
+        results["af_conflict_rollback"] = {"passed": True}
         h.gui_key(7)  # Re-open picker
         for _ in range(7):
             h.gui_key(6)  # Scroll down to 7 = Moto Only (mask 0x08)
@@ -379,7 +427,10 @@ def run_suite() -> dict:
         assert bus_trk1[6] == 3 and b1[4] == 7, f"Arbitrary Tap-to-Track failed to start: hdr={bus_trk1}, box={b1}"
         est_w, est_h = b1[2] - b1[0], b1[3] - b1[1]
         assert 55 <= est_w <= 115 and 48 <= est_h <= 105, f"Auto extent estimation out of range: w={est_w}, h={est_h} (true 80x70)"
-        # Frame 2 & 3: move the object by (+16, +8) -> new center (186, 123)!
+        for _ in range(12):
+            call_dsp_submit(req_va)
+            assert h.e.read_mem(AF_LIVE_BUS + 20, 8) == struct.pack("<4H", *b1[:4])
+        # Next frames: move the object by (+16, +8) -> new center (186, 123)!
         h.e.write_mem(y_va, build_synth_y(146, 88, 226, 158))
         call_dsp_submit(req_va)
         call_dsp_submit(req_va)
@@ -459,6 +510,22 @@ def run_suite() -> dict:
         )
         results["v120_picker_submenu_and_human_eye_fallback"] = {"passed": True, "fallback_pack": fb_pack, "specialist_pack": he_pack}
 
+        # Face first, then an eye within it and a stronger eye on another face.
+        h.e.write_mem(0x090C946F, bytes([3]))
+        call_dsp_out(hdr_va)
+        h.e.write_mem(0x090C946F, bytes([1]))
+        face = bytearray(640)
+        struct.pack_into("<BBHHHHHI", face, 160, 2, 0, 40, 20, 90, 76, 0, 0x3F700000)
+        h.e.write_mem(dets_va, bytes(face))
+        call_dsp_out(hdr_va)
+        assert h.e.read_mem(0x090C664C, 1) == bytes([2])
+        struct.pack_into("<BBHHHHHI", face, 480, 4, 0, 52, 36, 68, 48, 0, 0x3F400000)
+        struct.pack_into("<BBHHHHHI", face, 496, 4, 0, 252, 36, 268, 48, 0, 0x3F780000)
+        h.e.write_mem(dets_va, bytes(face))
+        call_dsp_out(hdr_va)
+        assert struct.unpack("<IIIIBB", h.e.read_mem(0x090C663C,18)) == (52,36,68,48,4,2)
+        results["af_same_face_eye_upgrade"] = {"passed": True}
+
         # Restore Mode 7 & clean fake files before remaining tests
         h.files.pop("A:\\S5_AF\\HUMAN_EYE.BIN", None)
         h.files.pop("A:\\S5_AF\\WILDLIFE.BIN", None)
@@ -471,7 +538,14 @@ def run_suite() -> dict:
         #   - CEVA-XM4 stop/start hot-reload
         #   - Focus-Window Builder post-hook (0x06702CBE) real AF takeover (+0x11=2)
         #   - Dual-threshold confidence gate, multi-subject highest-conf, sticky tracking, 1000ms occlusion memory!
-        h.files["A:\\S5_AF\\ALL_SUBJECTS.BIN"] = make_fake_cdnn(6)
+        replay_file = Path("af_predictions.json")
+        replay = json.loads(replay_file.read_text()) if replay_file.exists() else {}
+        for name, case in replay.items():
+            model = Path("dist/S5_AF", name + ".BIN").read_bytes()
+            assert hashlib.sha256(model).hexdigest() == case["sha256"]
+            h.files[f"A:\\S5_AF\\{name}.BIN"] = model
+        if not replay:
+            h.files["A:\\S5_AF\\ALL_SUBJECTS.BIN"] = make_fake_cdnn(6)
         h.ceva_events.clear()
         h.e.write_mem(STATE_ADDR + 0x04, bytes([1]))
         h.e.write_mem(STATE_ADDR + 0x05, bytes([1, 3]))
@@ -481,7 +555,7 @@ def run_suite() -> dict:
             h.gui_key(5)
         h.gui_key(7)
         assert h.state_byte(0x1A) == 1
-        assert "stop" in h.ceva_events and "start" in h.ceva_events, f"CEVA DSP stop/start not called: {h.ceva_events}"
+        assert "stop" in h.ceva_events and "start" in h.ceva_events and "load" in h.ceva_events and h.e.read_mem(0x08D30E54, 4) == bytes([1, 0, 1, 1]), f"CEVA DSP stop/start not called: {h.ceva_events}"
 
         # Verify all 6 new AF hooks are live (patched away from stock)
         for va, orig_hex in (
@@ -520,29 +594,38 @@ def run_suite() -> dict:
         for _ in range(35):
             call_dsp_out(hdr_va)
 
-        # Frame 1: 3 detections: low-conf 0.25 (0x3E800000), med 0.55 (0x3F0CCCCD), high 0.85 (0x3F59999A)
+        # Frame 0: Single-frame moderate flicker 0.68 (0x3F2E147B < 0.78 instant) -> MUST NOT show or lock on 1st frame!
         def pack_det(buf: bytearray, idx: int, cls: int, x1: int, y1: int, x2: int, y2: int, f32_hex: int) -> None:
             struct.pack_into("<BBHHHHHI", buf, idx * 16, cls, 0, x1, y1, x2, y2, 0, f32_hex)
 
+        d0 = bytearray(40 * 16)
+        pack_det(d0, 20, 3, 120, 40, 180, 100, 0x3F2E147B) # 0.68 single-frame glitch -> held for 2-frame confirm
+        h.e.write_mem(dets_va, bytes(d0))
+        call_dsp_out(hdr_va)
+        b_hdr0 = struct.unpack("<IIIHHBBBB", h.e.read_mem(AF_LIVE_BUS, 20))
+        assert b_hdr0[5] == 0, f"1-frame moderate glitch 0.68 must NOT show before 2-frame confirmation! count={b_hdr0[5]}"
+
+        # Frame 1: 4 detections: low 0.50 (<0.62 DROPPED), valid 0.70 (kept), high 0.85 (LOCKED), duplicate overlapping 0.76 (NMS DROPPED)
         d1 = bytearray(40 * 16)
-        pack_det(d1, 20, 3, 10, 10, 60, 60, 0x3E800000)    # 0.25 -> MUST BE DROPPED
-        pack_det(d1, 21, 3, 200, 50, 280, 130, 0x3F0CCCCD) # 0.55 -> kept, non-primary
-        pack_det(d1, 22, 3, 40, 60, 120, 160, 0x3F59999A)  # 0.85 -> HIGHEST CONF -> LOCKED!
+        pack_det(d1, 20, 3, 10, 10, 60, 60, 0x3F000000)    # 0.50 (< T_enter 0.62) -> MUST BE DROPPED
+        pack_det(d1, 21, 3, 200, 50, 280, 130, 0x3F333333) # 0.70 -> kept, non-primary
+        pack_det(d1, 22, 3, 40, 60, 120, 160, 0x3F59999A)  # 0.85 -> HIGHEST CONF -> INSTANT LOCKED!
+        pack_det(d1, 23, 3, 44, 64, 122, 162, 0x3F428F5C)  # 0.76 overlapping duplicate (IoU>0.8) -> NMS DROPPED!
         h.e.write_mem(dets_va, bytes(d1))
         call_dsp_out(hdr_va)
         b_hdr = struct.unpack("<IIIHHBBBB", h.e.read_mem(AF_LIVE_BUS, 20))
-        assert b_hdr[5] == 2, f"Low-conf 0.25 was NOT filtered from S5AfLiveBus! count={b_hdr[5]}"
+        assert b_hdr[5] == 2, f"Low-conf 0.50 or NMS dup was NOT filtered from S5AfLiveBus! count={b_hdr[5]}"
         # Primary box in bus must be the 0.85 subject (~40..120) with sel==1
         bus_boxes = [struct.unpack("<HHHHBBBB", h.e.read_mem(AF_LIVE_BUS + 20 + i * 12, 12)) for i in range(b_hdr[5])]
         prim = [b for b in bus_boxes if b[6] == 1]
         assert len(prim) == 1 and 30 <= prim[0][0] <= 50, f"Highest-conf subject not selected as primary: {bus_boxes}"
 
-        # Frame 2..6: Introduce challenger B at (200..280) with 0.92 (0x3F6B851F, > +0.07 but < +0.15 margin!)
+        # Frame 2..6: Introduce challenger B at (200..280) with 0.87 (0x3F5EB852, only +0.07 < +0.10 margin!)
         # Tracker MUST stay locked on Subject A (40..120, conf 0.80 = 0x3F4CCCCD)!
         for _ in range(5):
             d2 = bytearray(40 * 16)
             pack_det(d2, 20, 3, 42, 62, 122, 162, 0x3F4CCCCD)  # Subject A (0.80)
-            pack_det(d2, 21, 3, 200, 50, 280, 130, 0x3F6B851F) # Challenger B (0.92, only +0.12 margin)
+            pack_det(d2, 21, 3, 200, 50, 280, 130, 0x3F5EB852) # Challenger B (0.87, only +0.07 margin)
             h.e.write_mem(dets_va, bytes(d2))
             call_dsp_out(hdr_va)
         b_hdr_s = struct.unpack("<IIIHHBBBB", h.e.read_mem(AF_LIVE_BUS, 20))
@@ -551,7 +634,7 @@ def run_suite() -> dict:
         assert len(prim_s) == 1 and prim_s[0][0] < 100, f"Sticky tracker jumped prematurely to challenger B: {bus_s}"
 
         # Frame 7..12: Occlude Subject A completely while Challenger B (0.95) is visible!
-        # Memory coast window (1000ms / 32 frames) MUST hold lock near A and NOT jump to B!
+        # Memory coast window (1500ms / 45 frames) MUST hold lock near A and NOT jump to B!
         for _ in range(6):
             d_occ = bytearray(40 * 16)
             pack_det(d_occ, 20, 3, 200, 50, 280, 130, 0x3F733333)  # Only B (0.95)
@@ -560,9 +643,9 @@ def run_suite() -> dict:
         cdnn_coast = struct.unpack("<IIIIBB", h.e.read_mem(0x090C663C, 18))
         assert cdnn_coast[5] == 2 and cdnn_coast[0] < 120, f"Occlusion memory failed or jumped to B: {cdnn_coast}"
 
-        # Frame 13: Subject A reappears near (46..126) with modest 0.42 (0x3ED70A3D > T_keep 0.33) -> instant 1-frame re-acquisition!
+        # Frame 13: Subject A reappears near (46..126) with 0.54 (0x3F0A3D71 > T_keep 0.48) -> instant 1-frame re-acquisition!
         d_ret = bytearray(40 * 16)
-        pack_det(d_ret, 20, 3, 46, 64, 126, 164, 0x3ED70A3D)   # A returns (0.42)
+        pack_det(d_ret, 20, 3, 46, 64, 126, 164, 0x3F0A3D71)   # A returns (0.54)
         pack_det(d_ret, 21, 3, 200, 50, 280, 130, 0x3F733333)  # B still there (0.95)
         h.e.write_mem(dets_va, bytes(d_ret))
         call_dsp_out(hdr_va)
@@ -576,16 +659,143 @@ def run_suite() -> dict:
         h.e.write_mem(0x090C64C4 + 0x14, b"\x02")
         h.e.write_mem(0x090C663C, b"\x00" * 18)
         area_target = decode_bl(0x0661DDF2)
-        h.e.write_mem(0x08CC1818, b"\x00")  # AF-S / AF-C
+        h.e.write_mem(0x090C946F, b"\x05")  # AF-C
         assert h.call(area_target, 0, 0, 0, 0) == 1, "AF area-enable hook should return 1 in AF mode!"
-        h.e.write_mem(0x08CC1818, b"\x02")  # MF
+        h.e.write_mem(0x090C946F, b"\x03")  # MF
         assert h.call(area_target, 0, 0, 0, 0) == 0, "AF area-enable hook MUST yield in MF mode!"
-        h.e.write_mem(0x08CC1818, b"\x00")
+        h.e.write_mem(0x090C946F, b"\x05")
 
-        # Clean up ALL_SUBJECTS.BIN and restore Mode 7
-        h.files.pop("A:\\S5_AF\\ALL_SUBJECTS.BIN", None)
-        for _ in range(6):
-            h.gui_key(4)
+        builder = decode_bl(0x06702CBE)
+        h.e.breakpoint_add(0x066F9BE0)
+        def check_window(box):
+            x, y, r, b, cls = box[:5]
+            expected = (x*640//384, y*480//256, r*640//384, b*480//256, cls, 2)
+            assert struct.unpack("<IIIIBB", h.e.read_mem(0x090C663C, 18)) == expected
+
+        h.e.write_mem(0x090C64C4 + 24 + 0x14, b"\x02")  # stale slot 1 must be cleared
+        h.call(builder, 0, 0)
+        check_window(prim_r[0])
+        # Verify Subject AE priority metering channels are populated from locked AI target!
+        assert h.e.read_mem(0x090C64D8, 1) == bytes([2]), "Ch1 slot0 must be status=2 for Subject AE!"
+        assert h.e.read_mem(0x090C64C4 + 24 + 0x14, 1) == bytes(1), "Ch1 slot1+ must be cleared!"
+        assert h.e.read_mem(0x090C7980, 1) == bytes([3]), "AE subject fine box type must be 3!"
+        assert h.e.read_mem(0x090C7990, 2) == bytes([1, 2]), "AE subject enable & mode flags must be (1, 2)!"
+        assert h.e.read_mem(0x090C723C, 1) == bytes([1]), "AE metering face table count must be 1!"
+        assert h.e.read_mem(0x090C714C + 0x0F, 1) == bytes([1]), "AE metering slot0 valid byte must be 1!" 
+        tick = 0x08B26380
+        saved_tick = struct.unpack("<I", h.e.read_mem(tick, 4))[0]
+        for address, value in [(0x090C946F, b"\x03"), (0x090C7AA2, b"\x01"),
+                               (0x090C6350, struct.pack("<I", 1)), (0x090C6678, struct.pack("<HH", 1, 480)),
+                               (tick, struct.pack("<I", (saved_tick+451) & 0xffffffff))]:
+            old = h.e.read_mem(address, len(value))
+            h.e.write_mem(address, value)
+            h.e.write_mem(0x090C663C, b"Z"*18)
+            h.call(builder, 0, 0)
+            assert h.e.read_mem(0x090C663C, 18) == b"Z"*18, hex(address)
+            h.e.write_mem(address, old)
+        results["af_window_scaling_and_guards"] = {"passed": True}
+
+        def reset_subject():
+            h.e.write_mem(0x090C946F, bytes([3]))
+            h.e.write_mem(dets_va, bytes(640))
+            call_dsp_out(hdr_va)
+            h.e.write_mem(0x090C946F, bytes([1]))
+
+        def feed(data):
+            h.e.write_mem(dets_va, bytes(data))
+            call_dsp_out(hdr_va)
+            return struct.unpack("<HHHHBBBB", h.e.read_mem(AF_LIVE_BUS+20, 12))
+
+        reset_subject()
+        crowded = bytearray(640)
+        # 8 distinct non-overlapping high-conf (0.70) boxes + 1 top winner (0.95) -> display cap MUST clamp cleanly to 4!
+        for k in range(8):
+            x0 = 4 + (k % 4) * 50
+            y0 = 10 + (k // 4) * 90
+            pack_det(crowded, k, 1, x0, y0, x0 + 40, y0 + 60, 0x3F333333)
+        pack_det(crowded, 39, 4, 220, 42, 300, 122, 0x3F733333)
+        winner = feed(crowded)
+        assert winner[4] == 4 and winner[6] == 1 and winner[0] == 220, winner
+        assert h.e.read_mem(AF_LIVE_BUS+16, 1) == bytes([4]), f"Display cap must be 4, got {h.e.read_mem(AF_LIVE_BUS+16, 1)[0]}"
+        check_window(winner)
+        h.e.write_mem(0x090C6094, struct.pack("<I", 1))
+        for frame in range(16):
+            pair = bytearray(640)
+            pack_det(pair, 20, 4, 220+frame, 42, 300+frame, 122, 0x3F333333)
+            pack_det(pair, 21, 4, 10, 20, 70, 100, 0x3F733333)
+            assert feed(pair)[0] >= 220
+        h.e.write_mem(0x090C6094, bytes(4))
+        for frame in range(15):
+            assert (feed(pair)[0] < 100) == (frame == 14)
+        nearby = bytearray(640)
+        pack_det(nearby, 20, 4, 12, 20, 72, 100, 0x3F0A3D71) # 0.54 > T_keep 0.48
+        pack_det(nearby, 21, 4, 78, 20, 138, 100, 0x3F733333)
+        assert feed(nearby)[0] < 20
+        reset_subject()
+        bad = bytearray(640)
+        pack_det(bad, 0, 1, 10, 20, 385, 100, 0x3F733333)
+        pack_det(bad, 1, 1, 10, 20, 70, 100, 0x3F800001)
+        feed(bad)
+        assert h.e.read_mem(AF_LIVE_BUS+16, 1) == bytes(1)
+        results["af_crowd_half_press_and_invalid_boxes"] = {"passed": True}
+
+        if replay:
+            counts = {}
+            masks = {1: 63, 2: 63, 3: 12, 5: 60, 10: 63}
+            def eligible(row, mode):
+                score, cls, x, y, r, b = row
+                w, height = r-x, b-y
+                return (score >= 0.62 and masks[mode] & (1 << (cls-1)) and
+                        min(w,height) >= 10 and max(w,height) <= 6*min(w,height) and
+                        not (w >= (384*95)//100 and height >= (256*95)//100))
+            def rank(row, mode):
+                priority = (0,1,4,2,6,3,5)[row[1]] if mode == 2 else 0
+                return priority, row[0]
+            for mode, name, pack in [(1,"ALL_SUBJECTS",1), (2,"HUMAN_EYE",5), (3,"WILDLIFE",4),
+                                     (5,"VEHICLE",3), (10,"SMALL_EYE",2)]:
+                assert len(replay[name]["frames"]) == 64
+                while h.state_byte(0x1A) < mode:
+                    before = h.state_byte(0x1A)
+                    h.gui_key(4)
+                    assert h.state_byte(0x1A) == before+1
+                data = h.files[f"A:\\S5_AF\\{name}.BIN"]
+                for off in (0, 0x123400, 0x33B1E0, len(data)-64):
+                    assert h.e.read_mem(0x0A100000+off, 64) == data[off:off+64], (name, off)
+                hits = 0
+                for groups in replay[name]["frames"]:
+                    reset_subject()
+                    buf = bytearray(640)
+                    for group, rows in enumerate(groups):
+                        for k, (score, cls, *xy) in enumerate(rows):
+                            pack_det(buf, 10*group+k, cls, *xy, struct.unpack("<I",struct.pack("<f",score))[0])
+                    feed(buf)
+                    box = feed(buf)  # 2nd consecutive frame confirms moderate (0.62..0.75) detections!
+                    assert h.e.read_mem(AF_LIVE_BUS+18, 1) == bytes([pack]), name
+                    candidates = [row for rows in groups for row in rows if eligible(row, mode)]
+                    assert bool(h.e.read_mem(AF_LIVE_BUS+16, 1)[0]) == bool(candidates)
+                    if candidates:
+                        winner = max(candidates, key=lambda row: rank(row, mode))
+                        assert list(box[:5]) == winner[2:]+[winner[1]], (name, box, winner)
+                        assert box[6] == 1 and 0 <= box[0] < box[2] <= 384 and 0 <= box[1] < box[3] <= 256
+                        check_window(box)
+                        h.e.write_mem(0x090C663C, bytes(18))
+                        h.call(builder, 0, 0)
+                        check_window(box)
+                        hits += 1
+                    else:
+                        assert h.e.read_mem(0x090C664D, 1) == bytes(1)
+                counts[name] = hits
+            print("AF replay", counts, flush=True)
+            results["af_sd_model_replay"] = {"passed": True, "locks": counts}
+            for name in replay:
+                h.files.pop(f"A:\\S5_AF\\{name}.BIN")
+        else:
+            h.files.pop("A:\\S5_AF\\ALL_SUBJECTS.BIN", None)
+        h.e.write_mem(0x090C946F, bytes([1]))
+        h.e.write_mem(0x090C6678, bytes(4))
+        for _ in range(abs(7-h.state_byte(0x1A))):
+            h.gui_key(4 if h.state_byte(0x1A) < 7 else 3)
+        assert h.state_byte(0x1A) == 7
         results["v120_real_hw_af_suppression_takeover_and_stability"] = {"passed": True}
 
         # Restore OSD screen & re-open Control Center menu for remaining tests
@@ -649,6 +859,38 @@ def run_suite() -> dict:
         orig_prog = (REPO_ROOT / "work" / "s5_v29_decrypted" / "03_program.bin").read_bytes()
         assert h.e.read_mem(0x063C1982, 4) == orig_prog[0x063C1982 - 0x06280000:0x063C1982 - 0x06280000 + 4]
         assert h.e.read_mem(0x066BFD22, 4) == orig_prog[0x066BFD22 - 0x06280000:0x066BFD22 - 0x06280000 + 4]
+        # Execute safefmt_format_hook directly: purge DCIM/PRIVATE only, preserve firmware/mods/LUT, run completion cb!
+        sf_hook = decode_bl(0x063EAE94)
+        sf_req_va = 0x08E00400
+        sf_res_va = 0x08E00440
+        sf_cb_va  = 0x07204F00  # executable low-VA Thumb stub: str r0, [r0, #8]; bx lr
+        # Thumb-2: str r0, [r0, #8] (0x6080) + bx lr (0x4770) — proves cb(res) was really invoked!
+        h.e.write_mem(sf_cb_va, struct.pack("<HH", 0x6080, 0x4770))
+        h.files["A:\\DCIM\\100_PANA\\P1000001.JPG"] = b"photo1"
+        h.files["A:\\DCIM\\100_PANA\\P1000001.RW2"] = b"raw1"
+        h.files["A:\\PRIVATE\\PANA_GRP\\CLIP01.MP4"] = b"vid1"
+        h.files["A:\\S5_CC.CFG"] = b"keep_cfg"
+        h.files["A:\\LUT\\KODAK.cube"] = b"keep_lut"
+        h.e.write_mem(sf_req_va, struct.pack("<4I", 0x1000, 7, 0, sf_cb_va | 1))
+        h.e.write_mem(sf_res_va, b"\xFF" * 20)
+        h.safefmt_refreshes.clear()
+        h.safefmt_releases.clear()
+        h.safefmt_rmdirs.clear()
+        assert h.call(sf_hook, sf_req_va, sf_res_va) == 0
+        sf_st, sf_prog = struct.unpack("<HH", h.e.read_mem(sf_res_va, 4))
+        cb_marker = struct.unpack("<I", h.e.read_mem(sf_res_va + 8, 4))[0]
+        assert sf_st == 0 and sf_prog == 0x64, f"SafeFmt must set status=0 & progress=100%, got ({sf_st}, {sf_prog})"
+        assert cb_marker == sf_res_va, f"SafeFmt completion callback was NOT called! marker=0x{cb_marker:x}"
+        assert h.safefmt_refreshes == [0], f"SafeFmt must refresh FAT cache for slot 0: {h.safefmt_refreshes}"
+        assert h.safefmt_releases == [7], f"SafeFmt must release job handle 7: {h.safefmt_releases}"
+        assert "A:\\DCIM\\100_PANA\\P1000001.JPG" not in h.files, "DCIM JPG must be deleted!"
+        assert "A:\\DCIM\\100_PANA\\P1000001.RW2" not in h.files, "DCIM RW2 must be deleted!"
+        assert "A:\\PRIVATE\\PANA_GRP\\CLIP01.MP4" not in h.files, "PRIVATE MP4 must be deleted!"
+        assert h.files.get("A:\\S5_CC.CFG") == b"keep_cfg", "S5_CC.CFG MUST be preserved!"
+        assert h.files.get("A:\\LUT\\KODAK.cube") == b"keep_lut", "LUT MUST be preserved!"
+        assert "A:\\S5_MOD.BIN" in h.files, "S5_MOD.BIN MUST be preserved!"
+        h.files.pop("A:\\S5_CC.CFG", None)
+        h.files.pop("A:\\LUT\\KODAK.cube", None)
         results["bug2_pr103_playback_and_safefmt_redlines"] = {"passed": True}
 
         # 6. Bug 3 (Fn LUT Quick Bar clean exit & repeated toggle)
@@ -846,6 +1088,16 @@ def run_suite() -> dict:
 
         # 9b. S5_PHOTO.S5P deep verification: ALL 6 independent burst switches COMBINED SIMULTANEOUSLY + zero unsafe stack-arg hooks!
         h.e.write_mem(STATE_ADDR + 0x05, bytes([2, 0]))
+        original = h.e.read_mem(0x064A847C, 4)
+        h.e.write_mem(0x064A847C, bytes(4))
+        h.e.write_mem(STATE_ADDR+6, bytes([2]))
+        h.gui_key(7)
+        assert h.e.read_mem(PLUGIN_STAT+2*44+2, 1) == bytes([4])
+        assert h.e.read_mem(0x067360B6, 4) == bytes.fromhex("72f507f8")
+        assert h.e.read_mem(0x067360E8, 4) == bytes.fromhex("e9f742fc")
+        h.e.write_mem(0x064A847C, original)
+        h.gui_key(7)
+        results["burst_conflict_rollback"] = {"passed": True}
         for r in (0, 2, 3, 4, 5, 6, 7, 9, 11):
             h.e.write_mem(STATE_ADDR + 0x06, bytes([r]))
             h.gui_key(7)
@@ -880,6 +1132,79 @@ def run_suite() -> dict:
         photo_rec = h.e.read_mem(PLUGIN_STAT + 2 * 44, 16)
         assert photo_rec[2] == 2, f"Expected S5_PHOTO ACTIVE (2), got {photo_rec[2]}"
         results["p_photo_all_engines_independent_burst_no_stripe_hooks"] = {"passed": True}
+
+        h.e.breakpoint_add(0x064A7FFA)
+        h.e.breakpoint_add(0x0671F970)
+        wait_hook, hold_hook = decode_bl(0x064A847C), decode_bl(0x067360E8)
+        still, dial, speed, focus, es, ready, hss, hold = (
+            0x0B397588, 0x08CC84E1, 0x08CC57CB, 0x090C946F, 0x08C52848, 0x08B4441F, 0x090C4B5A, 0x08AAB9BE)
+        defaults = {still: bytes(4), dial: bytes([11]), speed: bytes([1]), focus: bytes([5]),
+                    es: bytes([1,0]), ready: bytes(1), hss: bytes(1), hold: bytes([3,0])}
+        saved = {a:h.e.read_mem(a,len(v)) for a,v in defaults.items()}
+        for a,v in defaults.items():
+            h.e.write_mem(a,v)
+        afc_lv_hook = decode_bl(0x06736152)
+        h.stock_afc_lv = 1
+        for addr, val, stock, wait, expect_skip_hold, expect_lv in [
+                (dial,11,1,0,True,0), (dial,1,1,0,True,0), (speed,2,1,0,True,0), (es,0,9,1,True,0),
+                (es,0,17,1,True,0), (es,2,9,1,True,0), (es,3,9,9,False,1), (dial,0,17,17,False,1),
+                (ready,1,9,9,False,1), (hss,1,5,5,False,1), (still,4,9,9,False,1),
+                (focus,3,5,0,False,1), (focus,1,5,0,False,1)]:
+            h.e.write_mem(addr, val.to_bytes(len(defaults[addr]),"little"))
+            h.e.write_mem(hold,defaults[hold])
+            h.burst_wait = stock
+            assert h.call(wait_hook,0,1,1,0) == wait, (hex(addr),val,stock)
+            hrc = h.call(hold_hook,1,8)
+            assert hrc == (0 if expect_skip_hold else 37), (hex(addr),val,hrc)
+            assert h.call(afc_lv_hook) == expect_lv, (hex(addr),val)
+            h.e.write_mem(addr,defaults[addr])
+        for h.burst_wait in range(19):
+            assert h.call(wait_hook,0,0,0,0) == (0 if h.burst_wait <= 17 else h.burst_wait)
+
+        # Verify v1.2.1 Burst Mode 3 (E-Shutter 12-bit readout) & Mode 4 (Mech/EFC Max + E12-bit)!
+        h.e.write_mem(STATE_ADDR + 0x05, bytes([2, 3]))
+        h.gui_key(4)  # burst_es_mode: 2 -> 3 (E12b Fast)
+        assert h.state_byte(0x1D) == 3
+        bd_hook = decode_bl(0x065208D8)
+        h.stock_bitdepth = 14
+        h.e.write_mem(es, bytes([1, 0]))
+        h.e.write_mem(dial, bytes([11]))
+        assert h.call(bd_hook, 0x20000, 0) == 12, "Mode 3 E-Shutter burst must use 12-bit readout!"
+        h.e.write_mem(dial, bytes([0]))  # Single shot -> must stay 14-bit!
+        assert h.call(bd_hook, 0x20000, 0) == 14, "Single shot MUST preserve 14-bit readout!"
+        h.e.write_mem(dial, bytes([11]))
+        h.e.write_mem(es, bytes([0, 0]))  # Mech shutter -> must stay 14-bit!
+        assert h.call(bd_hook, 0x20000, 0) == 14, "Mech/EFC shutter MUST preserve 14-bit readout!"
+
+        h.gui_key(4)  # burst_es_mode: 3 -> 4 (Mech/EFC Max + E12b)
+        assert h.state_byte(0x1D) == 4
+        mdly_hook = decode_bl(0x06708B20)
+        h.e.write_mem(es, bytes([0, 0]))
+        h.e.write_mem(dial, bytes([1]))  # Burst I Mech/EFC
+        h.burst_wait = 1
+        assert h.call(decode_bl(0x064A847C), 0, 1, 1, 0) == 0, "Mode 4 Mech/EFC Max removes 1-VD pad!"
+        mdly2_hook = decode_bl(0x06708B3C)
+        for sh_val in (0, 2):  # Both Mech(0) and EFC(2)!
+            h.e.write_mem(es, bytes([sh_val, 0]))
+            h.burst_wait = 1
+            assert h.call(decode_bl(0x064A847C), 0, 1, 1, 0) == 0, f"Mode 4 shutter={sh_val} must remove 1-VD pad!"
+            h.dly_calls.clear()
+            h.call(mdly_hook, 50)
+            h.call(mdly2_hook, 50)
+            assert h.dly_calls == [26, 26], f"Mode 4 shutter={sh_val} delays must be [26, 26], got {h.dly_calls}"
+        h.e.write_mem(es, bytes([0, 0]))
+        h.e.write_mem(dial, bytes([0]))  # Single shot -> 50ms preserved!
+        h.dly_calls.clear()
+        h.call(mdly_hook, 50)
+        assert h.dly_calls == [50], f"Single shot Mech delay must remain 50ms, got {h.dly_calls}"
+
+        # Restore burst_es_mode back to 2 and restore saved memory
+        h.e.write_mem(STATE_ADDR + 0x05, bytes([2, 3]))
+        h.gui_key(3); h.gui_key(3)
+        assert h.state_byte(0x1D) == 2
+        for a,v in saved.items():
+            h.e.write_mem(a,v)
+        results["burst_timing_matrix_and_12bit_mech_max"] = {"passed": True}
 
         # 9c. S5_COLOR.S5P deep verification (ARRI LogC3 + Dither + Dual-LUT + PhotoStyle bind + Playback guard + Portrait Beauty moved to Page 3 Row 12!)
         h.e.write_mem(STATE_ADDR + 0x05, bytes([3, 1]))
@@ -1081,6 +1406,21 @@ def run_suite() -> dict:
         assert struct.unpack("<I", h.e.read_mem(0x08A9D480, 4))[0] == 0x062B6C00, "Stock Slot 1 not restored on LUT OFF!"
         assert [0, 0, 0] in h.isp[isp_off_before:], f"lv_lut_apply(0,0,0) not called on disable: {h.isp[isp_off_before:]}"
         assert h.call(lv_gate_fn, 0) == 0, "lv_style_gate stayed 1 after turning LUT OFF!"
+
+        # SD switch must also release slot 16. A broken file must not look active.
+        h.e.write_mem(STATE_ADDR + 6, bytes([2]))
+        h.e.write_mem(STATE_ADDR + 0x4D, bytes([1]))
+        h.e.write_mem(STATE_ADDR + 0x60, b"bad.cube\0")
+        h.files["A:\\LUT\\bad.cube"] = b"LUT_3D_SIZE 9\n0 0 NaN\n"
+        h.gui_key(7)
+        assert h.state_byte(0x23) == 16 and h.state_byte(0x24) == 1
+        assert h.state_byte(0x4F) == 0 and h.e.read_mem(PLUGIN_STAT + 3 * 44 + 2, 1) == bytes([5])
+        h.gui_key(7)
+        assert h.state_byte(0x23) == 0 and h.state_byte(0x24) == 0
+        h.e.write_mem(STATE_ADDR + 6, bytes([1]))
+        h.e.write_mem(STATE_ADDR + 0x4D, bytes([0]))
+        h.e.write_mem(STATE_ADDR + 0x60, bytes(32))
+        results["bad_sd_lut_status_and_toggle"] = {"passed": True}
 
         # Bug 1 check: Exit menu to clean LiveView, press physical Fn2 (0x00100000) -> opens CC_VIS_LUT_BAR!
         h.gui_key(10)  # Exit Control Center -> CC_VIS_OFF

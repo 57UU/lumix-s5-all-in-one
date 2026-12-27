@@ -580,26 +580,29 @@ static void fl_ttl_install(const S5CoreApi *api, uint8_t mode, uint8_t compat) {
     g_ttl.skip_ae = 0u;
     g_ttl.pf_pwr  = 280u;
     if (mode == 1u) {
-        api->hook_patch_u16(MOD_ID_P_FL_TTL, VA_TTL_MIN_CLAMP,  0xE000u);
-        api->hook_patch_u16(MOD_ID_P_FL_TTL, VA_TTL_CUSTOM_CBZ, 0xBF00u);
-        api->hook_patch_bl(MOD_ID_P_FL_TTL,  VA_TTL_PF_MOVW,    (uint32_t)(uintptr_t)&fl_ttl_get_pf_tramp);
-        api->hook_patch_u16(MOD_ID_P_FL_TTL, VA_TTL_SINGLE_CBZ, 0xBF00u);
-        api->hook_patch_bl(MOD_ID_P_FL_TTL,  VA_TTL_OUT6_ENTRY_BL, (uint32_t)(uintptr_t)&fl_ttl_out6_entry_tramp);
-        api->hook_patch_bl(MOD_ID_P_FL_TTL,  VA_TTL_DECIDE_BL,     (uint32_t)(uintptr_t)&fl_ttl_decide_tramp);
-        api->hook_patch_bl(MOD_ID_P_FL_TTL,  VA_TTL_OUT6_CMT_BL,   (uint32_t)(uintptr_t)&fl_ttl_out6_commit_hook);
-        api->hook_patch_bl(MOD_ID_P_FL_TTL,  VA_TTL_AE_READY_BL,   (uint32_t)(uintptr_t)&fl_ttl_ae_ready_hook);
-        api->hook_patch_bw(MOD_ID_P_FL_TTL,  VA_TTL_SUB3_SKIP,     (uint32_t)(uintptr_t)&fl_ttl_sub3_tramp);
-        api->hook_patch_u16(MOD_ID_P_FL_TTL, VA_TTL_MERGE_OUT34,   0xE007u);
+        if (!api->hook_patch_u16(MOD_ID_P_FL_TTL, VA_TTL_MIN_CLAMP,  0xE000u)) goto fail;
+        if (!api->hook_patch_u16(MOD_ID_P_FL_TTL, VA_TTL_CUSTOM_CBZ, 0xBF00u)) goto fail;
+        if (!api->hook_patch_bl(MOD_ID_P_FL_TTL,  VA_TTL_PF_MOVW,    (uint32_t)(uintptr_t)&fl_ttl_get_pf_tramp)) goto fail;
+        if (!api->hook_patch_u16(MOD_ID_P_FL_TTL, VA_TTL_SINGLE_CBZ, 0xBF00u)) goto fail;
+        if (!api->hook_patch_bl(MOD_ID_P_FL_TTL,  VA_TTL_OUT6_ENTRY_BL, (uint32_t)(uintptr_t)&fl_ttl_out6_entry_tramp)) goto fail;
+        if (!api->hook_patch_bl(MOD_ID_P_FL_TTL,  VA_TTL_DECIDE_BL,     (uint32_t)(uintptr_t)&fl_ttl_decide_tramp)) goto fail;
+        if (!api->hook_patch_bl(MOD_ID_P_FL_TTL,  VA_TTL_OUT6_CMT_BL,   (uint32_t)(uintptr_t)&fl_ttl_out6_commit_hook)) goto fail;
+        if (!api->hook_patch_bl(MOD_ID_P_FL_TTL,  VA_TTL_AE_READY_BL,   (uint32_t)(uintptr_t)&fl_ttl_ae_ready_hook)) goto fail;
+        if (!api->hook_patch_bw(MOD_ID_P_FL_TTL,  VA_TTL_SUB3_SKIP,     (uint32_t)(uintptr_t)&fl_ttl_sub3_tramp)) goto fail;
+        if (!api->hook_patch_u16(MOD_ID_P_FL_TTL, VA_TTL_MERGE_OUT34,   0xE007u)) goto fail;
     } else if (mode == 2u) {
-        api->hook_patch_u16(MOD_ID_P_FL_TTL, VA_TTL_CUSTOM_CBZ,    0xBF00u);
-        api->hook_patch_u32(MOD_ID_P_FL_TTL, VA_TTL_PF_MOVW,       fl_movw_r0(280u));
-        api->hook_patch_u16(MOD_ID_P_FL_TTL, VA_TTL_SINGLE_CBZ,    0xBF00u);
-        api->hook_patch_bw(MOD_ID_P_FL_TTL,  VA_TTL_SUB3_SKIP,     (uint32_t)(uintptr_t)&fl_ttl_sub3_tramp);
-        api->hook_patch_u16(MOD_ID_P_FL_TTL, VA_TTL_MERGE_OUT34,   0xE007u);
+        if (!api->hook_patch_u16(MOD_ID_P_FL_TTL, VA_TTL_CUSTOM_CBZ,    0xBF00u)) goto fail;
+        if (!api->hook_patch_u32(MOD_ID_P_FL_TTL, VA_TTL_PF_MOVW,       fl_movw_r0(280u))) goto fail;
+        if (!api->hook_patch_u16(MOD_ID_P_FL_TTL, VA_TTL_SINGLE_CBZ,    0xBF00u)) goto fail;
+        if (!api->hook_patch_bw(MOD_ID_P_FL_TTL,  VA_TTL_SUB3_SKIP,     (uint32_t)(uintptr_t)&fl_ttl_sub3_tramp)) goto fail;
+        if (!api->hook_patch_u16(MOD_ID_P_FL_TTL, VA_TTL_MERGE_OUT34,   0xE007u)) goto fail;
     } else {
-        api->hook_patch_u16(MOD_ID_P_FL_TTL, VA_TTL_MERGE_OUT34,   0xE007u);
+        if (!api->hook_patch_u16(MOD_ID_P_FL_TTL, VA_TTL_MERGE_OUT34,   0xE007u)) goto fail;
     }
     g_fl_ttl_patched = 1u;
+    return;
+fail:
+    api->hook_rollback_module(MOD_ID_P_FL_TTL);
 }
 
 static void pflash_rollback_all(const S5CoreApi *api) {
@@ -709,14 +712,23 @@ static int pflash_apply(const S5CoreApi *api, const CcState *st) {
         }
         if (all_ok) {
             for (uint32_t i = 0u; i < 8u; ++i) {
-                api->hook_patch_bl(MOD_ID_P_FL_MBURST, sites[i].va, sites[i].fn);
+                if (!api->hook_patch_bl(MOD_ID_P_FL_MBURST, sites[i].va, sites[i].fn)) {
+                    all_ok = 0;
+                    break;
+                }
             }
-            if (st->mburst_mode >= 2u &&
-                fl_rd32_aligned(FLASH_UART3_POLL_BL) == mod_thumb_branch_u32(FLASH_UART3_POLL_BL, FLASH_UART3_POLL_TGT, 1)) {
-                api->hook_patch_bl(MOD_ID_P_FL_TTLBST, FLASH_UART3_POLL_BL, (uint32_t)(uintptr_t)&flash_uart3_poll_hook);
+            if (all_ok && st->mburst_mode >= 2u) {
+                all_ok = fl_rd32_aligned(FLASH_UART3_POLL_BL) ==
+                         mod_thumb_branch_u32(FLASH_UART3_POLL_BL, FLASH_UART3_POLL_TGT, 1) &&
+                         api->hook_patch_bl(MOD_ID_P_FL_TTLBST, FLASH_UART3_POLL_BL,
+                                            (uint32_t)(uintptr_t)&flash_uart3_poll_hook);
             }
-            g_fl_mburst_mode = st->mburst_mode;
-            active_mask |= (1u << 2);
+            if (all_ok) {
+                g_fl_mburst_mode = st->mburst_mode;
+                active_mask |= (1u << 2);
+            } else {
+                api->hook_rollback_module(MOD_ID_P_FL_MBURST);
+            }
         }
     }
 
@@ -735,7 +747,9 @@ static int pflash_apply(const S5CoreApi *api, const CcState *st) {
     }
 
     if (active_mask) g_fl_hits++;
-    uint8_t state = g_fl_hss_tripped ? S5_PSTAT_CONFLICT_PAUSE
+    int failed = (g_fl_ttl_mode && !g_fl_ttl_patched && !g_fl_hss_tripped) ||
+                 (st->mburst_mode && !g_fl_mburst_mode);
+    uint8_t state = failed ? S5_PSTAT_LOAD_ERROR : g_fl_hss_tripped ? S5_PSTAT_CONFLICT_PAUSE
                                      : (active_mask ? S5_PSTAT_ACTIVE : S5_PSTAT_IDLE_OFF);
     api->report_status(S5_PID_FLASH, state, g_fl_hss_tripped ? 6u : 0u,
                        g_fl_hits, active_mask, g_fl_ttl_mode, g_fl_hss_tripped);

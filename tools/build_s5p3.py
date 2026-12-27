@@ -181,17 +181,28 @@ def link_elf32_s5p3(obj_path: pathlib.Path, allow_vfp: bool = False) -> tuple[by
     if entry_off is None:
         raise ValueError(f"Missing s5_plugin_entry in {obj_path.name}")
 
-    # Optional Zero-VFP guard
+    # Optional Zero-VFP guard (respects ARM ELF $t/$d mapping symbols so literal pools are not mis-disassembled!)
     if not allow_vfp:
         md = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
+        sec_maps: dict[int, list[tuple[int, str]]] = {}
+        for sname, st_val, _, _, st_shndx in syms:
+            if st_shndx in sec_va and (sname == "$t" or sname.startswith("$t.") or sname == "$d" or sname.startswith("$d.")):
+                sec_maps.setdefault(st_shndx, []).append((st_val, sname[:2]))
         for i in prog_secs:
             if not sec_name(i).startswith(".text"):
                 continue
             va0 = sec_va[i]
             sz = shdrs[i][5]
-            for ins in md.disasm(bytes(out[va0 : va0 + sz]), va0):
-                if ins.mnemonic.startswith(VFP_PREFIXES):
-                    raise RuntimeError(f"VFP instruction forbidden in {obj_path.name}: {ins.mnemonic} {ins.op_str} @ {ins.address:#x}")
+            marks = sorted(sec_maps.get(i, [(0, "$t")]))
+            for idx_m, (off0, kind) in enumerate(marks):
+                if kind != "$t":
+                    continue
+                off1 = marks[idx_m + 1][0] if idx_m + 1 < len(marks) else sz
+                if off1 <= off0:
+                    continue
+                for ins in md.disasm(bytes(out[va0 + off0 : va0 + off1]), va0 + off0):
+                    if ins.mnemonic.startswith(VFP_PREFIXES):
+                        raise RuntimeError(f"VFP instruction forbidden in {obj_path.name}: {ins.mnemonic} {ins.op_str} @ {ins.address:#x}")
 
     return bytes(out), entry_off, bss_size, sorted(set(reloc_offs))
 

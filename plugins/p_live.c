@@ -67,6 +67,7 @@ static uint8_t  g_live_format       = 0u;
 static uint8_t  g_hsp_heic_en       = 0u;
 static uint8_t  g_rw2_s5m2_en       = 0u;
 static uint8_t  g_hdrgm_ev          = 0u; /* Default OFF [EXPERIMENTAL] */
+static uint8_t  g_live_pressed;
 static uint8_t  g_live_capturing    = 0u;
 static uint32_t g_live_cap_start_ms = 0u;
 static uint32_t g_live_pkg_count    = 0u;
@@ -165,6 +166,7 @@ static int plive_convert_hsp_to_heic(LiveFmtReq *req) {
     }
     if (!found) return 0;
     uint32_t hevc_len = req->in_len - hevc_off;
+    if (hevc_len > UINT32_MAX - 8u) return 0;
     uint32_t mdat_size = 8u + hevc_len;
     uint32_t hdr_size  = 24u + 47u;
     if ((uint64_t)hdr_size + (uint64_t)mdat_size > (uint64_t)req->out_cap) return 0;
@@ -206,7 +208,7 @@ static int plive_rewrite_rw2_model(LiveFmtReq *req) {
         return 0;
     for (uint32_t i = 0u; i < req->in_len; ++i) req->out_buf[i] = req->in_buf[i];
     uint32_t replaced = 0u;
-    for (uint32_t i = 0u; i + 7u <= req->in_len; ++i) {
+    for (uint32_t i = 0u; i <= req->in_len - 7u; ++i) {
         if (req->out_buf[i] == 'D' && req->out_buf[i + 1u] == 'C' && req->out_buf[i + 2u] == '-' &&
             req->out_buf[i + 3u] == 'S' && req->out_buf[i + 4u] == '5' &&
             req->out_buf[i + 5u] == '\0' && req->out_buf[i + 6u] == '\0') {
@@ -324,6 +326,7 @@ static uint32_t plive_fs_close_hook(uint32_t fd, uint32_t flags) {
 
 static void plive_rollback_all(const S5CoreApi *api) {
     api->hook_rollback_module(MOD_ID_P_LIVE_FS);
+    g_live_pressed = 0u;
     g_live_active    = 0u;
     g_live_capturing = 0u;
     g_hsp_heic_en    = 0u;
@@ -345,7 +348,7 @@ static void plive_report(const S5CoreApi *api) {
     if (g_live_active && is_video_mode && !g_hsp_heic_en && !g_rw2_s5m2_en && !g_hdrgm_ev) {
         api->report_status(S5_PID_LIVE, S5_PSTAT_WAITING, 2u, g_live_pkg_count, LIVE_TARGET_QID_6K24OG, 0u, 0u);
     } else {
-        api->report_status(S5_PID_LIVE, S5_PSTAT_ACTIVE, 0u, total,
+        api->report_status(S5_PID_LIVE, total ? S5_PSTAT_ACTIVE : S5_PSTAT_WAITING, 0u, total,
                            g_live_pkg_count, g_hsp_conv_count, g_hdrgm_count);
     }
 }
@@ -377,12 +380,15 @@ static void plive_tick(const S5CoreApi *api, const CcState *st) {
     if (mode_flags & 4u) { g_live_capturing = 0u; plive_report(api); return; }
     uint32_t shut = *(const volatile uint32_t *)(uintptr_t)LIVE_SHUTTER_VA;
     uint32_t now  = *(const volatile uint32_t *)(uintptr_t)LIVE_TICK_MS_VA;
-    if ((shut & 0x200u) && !g_live_capturing) {
+    uint8_t pressed = (shut & 0x200u) != 0u;
+    int rising = pressed && !g_live_pressed;
+    g_live_pressed = pressed;
+    if (rising && !g_live_capturing) {
         g_live_capturing = 1u;
         g_live_cap_start_ms = now;
     } else if (g_live_capturing && (now - g_live_cap_start_ms) >= LIVE_DURATION_MS) {
         g_live_capturing = 0u;
-        g_live_pkg_count++;
+        /* Only the successful packager counts a completed photo. */
         plive_report(api);
     }
     (void)st;
@@ -415,11 +421,16 @@ int s5_plugin_entry(const S5CoreApi *api, uint32_t cmd, void *arg) {
         case S5_PCMD_CUSTOM: {
             LiveFmtReq *req = (LiveFmtReq *)arg;
             if (!req) return 0;
-            if (req->subcmd == LIVE_CMD_PACKAGE_LIVE) return plive_package_motion_photo(req);
-            if (req->subcmd == LIVE_CMD_CONVERT_HSP)  return plive_convert_hsp_to_heic(req);
-            if (req->subcmd == LIVE_CMD_REWRITE_RW2)  return plive_rewrite_rw2_model(req);
-            if (req->subcmd == LIVE_CMD_INJECT_HDRGM) return plive_inject_hdrgm(req);
-            return 0;
+            int ok;
+            switch (req->subcmd) {
+                case LIVE_CMD_PACKAGE_LIVE: ok = plive_package_motion_photo(req); break;
+                case LIVE_CMD_CONVERT_HSP:  ok = plive_convert_hsp_to_heic(req); break;
+                case LIVE_CMD_REWRITE_RW2:  ok = plive_rewrite_rw2_model(req); break;
+                case LIVE_CMD_INJECT_HDRGM: ok = plive_inject_hdrgm(req); break;
+                default: return 0;
+            }
+            if (ok) plive_report(api);
+            return ok;
         }
         default:
             return 1;

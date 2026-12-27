@@ -326,15 +326,37 @@ static void pvid_fill_ui_buf(VidUiRow *dst, const uint16_t *qids, uint32_t cnt, 
     dst[out].pad1 = 0u;
 }
 
+/* A terminator is an entry too. Restore only while the entire written
+ * prefix is still ours: the native menu may have switched profiles. */
+#define VID_LIVE_WORDS (93u * 2u)
+static uint32_t g_live_before[VID_LIVE_WORDS], g_live_after[VID_LIVE_WORDS];
+static uint32_t g_live_words;
+
+static void pvid_restore_live_ui(const S5CoreApi *api) {
+    volatile uint32_t *lo = (volatile uint32_t *)(uintptr_t)VID_LIVE_UI_BASE;
+    volatile uint32_t *hi = (volatile uint32_t *)(uintptr_t)(VID_LIVE_UI_BASE | 0x80000000u);
+    uint32_t words = g_live_words;
+    g_live_words = 0u;
+    if (!words) return;
+    for (uint32_t i = 0; i < words; ++i)
+        if (lo[i] != g_live_after[i]) return;
+    for (uint32_t i = 0; i < words; ++i) lo[i] = hi[i] = g_live_before[i];
+    api->dcache_clean_inv(VID_LIVE_UI_BASE, words * 4u);
+}
+
 static void pvid_write_live_ui(const S5CoreApi *api, const uint16_t *qids, uint32_t cnt, uint16_t flags) {
     if (cnt > 92u) cnt = 92u;
     uint32_t lo = VID_LIVE_UI_BASE & 0x7FFFFFFFu;
     uint32_t hi = VID_LIVE_UI_BASE | 0x80000000u;
+    for (uint32_t i = 0; i < (cnt + 1u) * 2u; ++i)
+        g_live_before[i] = mod_read_u32(lo + i * 4u);
     uint32_t out = 0u;
     for (uint32_t i = 0u; i < cnt; ++i) {
         if (pvid_qid_forbidden(qids[i])) continue;
         volatile uint16_t *pl = (volatile uint16_t *)(uintptr_t)(lo + out * 8u);
         volatile uint16_t *ph = (volatile uint16_t *)(uintptr_t)(hi + out * 8u);
+        g_live_after[out * 2u] = qids[i] | ((uint32_t)flags << 16);
+        g_live_after[out * 2u + 1u] = 0;
         pl[0] = qids[i]; pl[1] = flags; pl[2] = 0u; pl[3] = 0u;
         ph[0] = qids[i]; ph[1] = flags; ph[2] = 0u; ph[3] = 0u;
         out++;
@@ -343,6 +365,9 @@ static void pvid_write_live_ui(const S5CoreApi *api, const uint16_t *qids, uint3
     volatile uint16_t *eh = (volatile uint16_t *)(uintptr_t)(hi + out * 8u);
     el[0] = 0xFFFFu; el[1] = 0u; el[2] = 0u; el[3] = 0u;
     eh[0] = 0xFFFFu; eh[1] = 0u; eh[2] = 0u; eh[3] = 0u;
+    g_live_after[out * 2u] = 0xFFFFu;
+    g_live_after[out * 2u + 1u] = 0;
+    g_live_words = (out + 1u) * 2u;
     api->dcache_clean_inv(lo, (out + 1u) * 8u);
 }
 
@@ -362,6 +387,7 @@ static void pvid_nroff_restore_safe(const S5CoreApi *api) {
 }
 
 static void pvid_rollback_all(const S5CoreApi *api) {
+    pvid_restore_live_ui(api);
     pvid_og3k_rollback(api);
     pvid_dir1_sync(api, 0, 0);
     /* Restore 12 desqueeze halfwords (0x0104 -> 0x0101) cleanly */
@@ -410,11 +436,9 @@ static int pvid_apply(const S5CoreApi *api, const CcState *st) {
     else if (live0 == 0x0093u || live0 == 0x00F3u || live0 == 0x00AFu)
         g_vid_live_is_pal = 1;
 
+    else g_vid_live_is_pal = -1;
+
     if (!any_feature) {
-        if (g_vid_live_is_pal == 0)
-            pvid_write_live_ui(api, k_ntsc_ui_stk, 34u, 0x0104u);
-        else if (g_vid_live_is_pal == 1)
-            pvid_write_live_ui(api, k_pal_ui_stk, 22u, 0x0104u);
         api->report_status(S5_PID_VIDEO, S5_PSTAT_IDLE_OFF, 0u, g_vid_apply_hits, 0u, 0u, 0u);
         return 1;
     }
@@ -644,8 +668,8 @@ static int pvid_apply(const S5CoreApi *api, const CcState *st) {
         else if (g_vid_live_is_pal == 1)
             pvid_write_live_ui(api, pal_ui, pui_c, 0x0104u);
 
-        g_vid_ui_entries = nui_c;
-        g_vid_wl_entries = nwl_c;
+        g_vid_ui_entries = g_vid_live_is_pal == 1 ? pui_c : nui_c;
+        g_vid_wl_entries = g_vid_live_is_pal == 1 ? pwl_c : nwl_c;
         patched_features++;
     }
 

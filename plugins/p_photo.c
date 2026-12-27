@@ -61,15 +61,26 @@
 #define BURST_COMMIT_TGT      0x064A80C8u
 #define BURST_WAIT_BL_VA      0x064A847Cu /* bl 0x064A7FFA (4 args): computes inter-frame wait VDs */
 #define BURST_WAIT_TGT        0x064A7FFAu
+#define BURST_AFC_LV_BL_VA    0x06736152u /* bl 0x064A8150 (0 args): returns 1 in AF-C LV burst, bypassing fast 0x067360B4! */
+#define BURST_AFC_LV_TGT      0x064A8150u
 #define BURST_AFC_HOLD_BL_VA  0x067360E8u /* bl 0x0671F970 (2 args): AF-C inter-frame 3-VD (50ms) hold */
 #define BURST_AFC_HOLD_TGT    0x0671F970u
 #define BURST_AFC_HOLD_CNT_VA 0x08AAB9BEu /* 0x08AAB9B8 + 6: uint16 remaining hold VDs */
 #define BURST_ESHUT_STAGE_VA  0x08C52AA8u /* uint16 staged shutter flag before 0x064A80C8 commit */
-#define BURST_ESHUT_HW_VA     0x08C52848u /* uint16 active hardware e-shutter: 0=mech/EFC, 1=e-shutter */
+#define BURST_ESHUT_HW_VA     0x08C52848u /* uint16 active hardware shutter: 0=Mech, 1=E-Shutter, 2=EFC */
 #define BURST_DIAL_VA         0x08CC84E1u /* Physical Drive Dial: 0=Single, 1=Burst I, 0x0B=Burst II */
 #define BURST2_SET_VA         0x08CC57CBu /* Burst II menu speed: 1=H, 6=M, 2=L */
 #define BURST_ESHUT_FLAG_VA   0x08CC5590u
-#define BURST_AF_MODE_VA      0x08CC1818u /* 0=AFS, 1=AFC, 2=MF */
+#define BURST_AF_MODE_VA      0x090C946Fu /* 0x090C9408+0x67: 3=MF, 5/6=AFC, others=AFS (0x066FAF5E/0x0650570E verified) */
+/* Verified 2-arg sensor bit-depth getter (0x06520828) -> downstream 0x065207D8 DMA packer auto-syncs to 12-bit! */
+#define BURST_BITDEPTH_BL1_VA 0x065208D8u /* bl 0x06520828 (2 args) */
+#define BURST_BITDEPTH_BL2_VA 0x065A126Eu /* bl 0x06520828 (2 args) */
+#define BURST_BITDEPTH_BL3_VA 0x06721622u /* bl 0x06520828 (2 args) */
+#define BURST_BITDEPTH_TGT    0x06520828u
+/* Verified 1-arg mechanical shutter post-fire dly_tsk(50ms) callsite (EFC/Mech Max Burst mode=4 only) */
+#define BURST_MECH_DLY_BL_VA  0x06708B20u /* bl 0x066C23E8 (1 arg: *(u16*)0x06318886 == 50ms) */
+#define BURST_MECH_DLY2_BL_VA 0x06708B3Cu /* bl 0x066C23E8 (1 arg: [0x08AB1834+0x14] EFC/mech delay) */
+#define BURST_MECH_DLY_TGT    0x066C23E8u
 #define STILL_MODE_FLAGS_VA   0x0B397588u /* bit2 == 0 -> Still Photo mode (isolated from Video!) */
 #define PHOTO_TICK_MS_VA      0x08AB6394u /* 1ms RTOS tick */
 #define SFX_ASYNC_PLAY_FN     0x0647845Eu /* void sfx_play_async(uint32_t slot, uint32_t vol); slot 11=E-shutter click */
@@ -130,6 +141,8 @@ static uint8_t  g_beep_muted       = 0u;
 static uint8_t  g_6k_boost_en      = 0u; /* Independent: 6K Photo 260M / GOP3 boost */
 static uint32_t g_burst_shots      = 0u;
 static uint32_t g_burst_last_ms    = 0u; /* Reset g_burst_shots after >1500ms idle gap (fixes permanent lockout!) */
+static uint32_t g_afc_lv_seq       = 0u; /* AF-C shot counter for balanced periodic LV/AF refresh */
+static uint32_t g_afc_lv_last_ms   = 0u;
 static uint32_t g_dualiso_saved    = 0u;
 static uint8_t  g_dualiso_touched  = 0u;
 static volatile uint32_t g_lvcnd_lock = 0u;
@@ -211,10 +224,22 @@ static inline int is_still_photo_mode(void) {
     return ((*(const volatile uint32_t *)(uintptr_t)STILL_MODE_FLAGS_VA) & 4u) == 0u;
 }
 
+/* Share the flash-ready and HSS indicators used by p_flash. */
+static inline int burst_timing_allowed(void) {
+    return is_still_photo_mode() &&
+           !*(const volatile uint8_t *)(uintptr_t)0x08B4441Fu &&
+           !*(const volatile uint8_t *)(uintptr_t)0x090C4B5Au;
+}
+
+static inline int burst_drive_selected(void) {
+    uint8_t dial = *(const volatile uint8_t *)(uintptr_t)BURST_DIAL_VA;
+    return dial == 1u || dial == 0x0Bu;
+}
+
 /* True ONLY when Physical Drive Dial is on II (0x0B) & Burst II is H (1) and Dial-II H+ is enabled:
  * Physical Drive Dial I (0x01) remains 100% untouched stock H! */
 static inline int is_hplus_dial2_active(void) {
-    if (!g_burst_hplus_d2 || !is_still_photo_mode()) return 0;
+    if (!g_burst_hplus_d2 || !burst_timing_allowed()) return 0;
     uint8_t dial = *(const volatile uint8_t *)(uintptr_t)BURST_DIAL_VA;
     uint8_t b2   = *(const volatile uint8_t *)(uintptr_t)BURST2_SET_VA;
     return (dial == 0x0Bu && b2 == 1u);
@@ -260,96 +285,139 @@ static uint32_t burst_wait_vds_hook(uint32_t a0, uint32_t a1, uint32_t a2, uint3
     typedef uint32_t (*orig_wait_fn)(uint32_t, uint32_t, uint32_t, uint32_t);
     uint32_t stock_wait = ((orig_wait_fn)(uintptr_t)(BURST_WAIT_TGT | 1u))(a0, a1, a2, a3);
 
-    uint32_t mode_code = (a0 >= 0x08000000u && a0 < 0x10000000u)
-                             ? *(const volatile uint32_t *)(uintptr_t)a0
-                             : a0;
-
-    int hplus_now = is_hplus_dial2_active();
+    if (!burst_timing_allowed() || stock_wait > 17u) return stock_wait;
+    uint16_t shutter = *(const volatile uint16_t *)(uintptr_t)BURST_ESHUT_HW_VA;
     uint8_t af_mode = *(const volatile uint8_t *)(uintptr_t)BURST_AF_MODE_VA;
-    uint8_t eshut   = (hplus_now || a1 != 0u ||
-                       *(const volatile uint16_t *)(uintptr_t)BURST_ESHUT_HW_VA == 1u ||
-                       *(const volatile uint8_t *)(uintptr_t)BURST_ESHUT_FLAG_VA != 0u) ? 1u : 0u;
+    int is_afc = (af_mode == 5u || af_mode == 6u);
+    if (shutter > 2u) return stock_wait; /* 0=Mech, 1=E-Shutter, 2=EFC */
+    int is_es = (shutter == 1u);
 
-    /* 1. Play crisp electronic shutter sound if enabled during E-Shutter burst */
-    if (eshut && g_burst_eshut_sfx) {
-        burst_maybe_play_eshut_click();
+    uint32_t now = *(const volatile uint32_t *)(uintptr_t)PHOTO_TICK_MS_VA;
+    if ((uint32_t)(now - g_burst_last_ms) > 1500u) g_burst_shots = 0u;
+    g_burst_last_ms = now;
+    uint32_t target = stock_wait;
+    if (g_burst_bracket) {
+        uint32_t mode = (a0 >= 0x08000000u && a0 <= 0x0FFFFFFCu && !(a0 & 3u))
+                      ? *(const volatile uint32_t *)(uintptr_t)a0 : a0;
+        if (mode == 0x600u) {
+            if (stock_wait < 3u) return stock_wait;
+            target = 1u;
+        }
     }
-
-    /* 2. Exposure / Focus Bracketing speedup (mode 0x600: stock 5 VD -> 1 VD) — independent! */
-    if (g_burst_bracket && mode_code == 0x600u && stock_wait >= 3u) {
-        g_burst_shots++;
-        g_photo_hits++;
-        return 1u;
+    if (target == stock_wait) {
+        if (!burst_drive_selected()) return stock_wait;
+        if (is_es && g_burst_eshut_sfx) burst_maybe_play_eshut_click();
+        /* A staged shutter request is not proof that hardware has switched. */
+        if (is_es && is_hplus_dial2_active()) target = 0u;
+        else if (is_es && g_burst_es_mode >= 2u) target = 0u;
+        else if (!is_es && g_burst_es_mode >= 4u) target = 0u; /* Mech (0) & EFC (2) Max Burst removes 1-VD pad */
+        else if (is_afc && g_burst_afc_mod)
+            target = (g_burst_afc_mod >= 2u ? 0u : 1u) + (is_es ? 0u : 1u);
+        else if (is_es && g_burst_es_mode == 1u)
+            target = 1u;
+        /* Keep stock 1-VD pad unless E-Shutter Max (mode>=2 / Dial-II H+) or Mech/EFC Max (mode==4). */
+        if (stock_wait == 1u) {
+            int allow_zero = (is_es && (g_burst_es_mode >= 2u ||
+                (*(const volatile uint8_t *)(uintptr_t)BURST_DIAL_VA == 0x0Bu &&
+                 *(const volatile uint8_t *)(uintptr_t)BURST2_SET_VA == 1u))) ||
+                (!is_es && g_burst_es_mode >= 4u);
+            if (!allow_zero) return stock_wait;
+        }
     }
+    if (target >= stock_wait) return stock_wait;
+    g_burst_shots++;
+    g_photo_hits++;
+    return target;
+}
 
-    /* 3. Clamp hidden alt-LV 9-VD / 17-VD AF-C penalty spikes back to 0 */
-    if ((hplus_now || g_burst_afc_mod > 0u) && a2 != 0u && (stock_wait == 9u || stock_wait == 17u)) {
+/* AF-C LiveView-Between-Shots Gate (0x06736152 -> bl 0x064A8150):
+ * Disassembly-verified: on shots 1..N, when 0x064A8150 returns 1 (AF-C LV mode), 0x06736158 takes the slow
+ * full-LiveView restart path (0x06751920, ~4.5-4.9fps) and completely bypasses fast burst 0x067360B4!
+ *  - Balanced (afc_mod==1): refreshes full AF-C LV every 3rd shot (0, 0, 1 -> ~6.5-7.5fps w/ active AF-C)
+ *  - Max (afc_mod==2) / Dial-II H+: routes shots 1..N through fast burst 0x067360B4 (matches AF-S speed!) */
+static uint32_t burst_afc_lv_hook(void) {
+    uint32_t stock_lv = ((uint32_t (*)(void))(uintptr_t)(BURST_AFC_LV_TGT | 1u))();
+    if (!stock_lv) return 0u;
+    if (!burst_timing_allowed() || !burst_drive_selected()) return stock_lv;
+    uint8_t af_mode = *(const volatile uint8_t *)(uintptr_t)BURST_AF_MODE_VA;
+    uint16_t shutter = *(const volatile uint16_t *)(uintptr_t)BURST_ESHUT_HW_VA;
+    if ((af_mode != 5u && af_mode != 6u) || shutter > 2u) return stock_lv;
+
+    uint32_t now = *(const volatile uint32_t *)(uintptr_t)PHOTO_TICK_MS_VA;
+    if ((uint32_t)(now - g_afc_lv_last_ms) > 1500u) g_afc_lv_seq = 0u;
+    g_afc_lv_last_ms = now;
+
+    if (is_hplus_dial2_active() || g_burst_afc_mod >= 2u) {
+        g_afc_lv_seq++;
         g_photo_hits++;
         return 0u;
     }
-
-    /* Reset burst counter cleanly on idle gap (>1500ms) instead of permanent 1000-shot lockout! */
-    uint32_t now_b = *(const volatile uint32_t *)(uintptr_t)PHOTO_TICK_MS_VA;
-    if ((uint32_t)(now_b - g_burst_last_ms) > 1500u) g_burst_shots = 0u;
-    g_burst_last_ms = now_b;
-
-    if (stock_wait < 2u)
-        return stock_wait;
-
-    /* 4. Dial-II Dedicated H+ (max E-Shutter speed for BOTH AF-S & AF-C!) */
-    if (hplus_now) {
-        g_burst_shots++;
-        g_photo_hits++;
-        return 0u;
-    }
-
-    /* 5. AF-C Continuous Burst Speedup (independent! Works for BOTH Mechanical & Electronic shutter!)
-     *    Stock AF-C returns 4..6 VDs (0x06318900 hi=4, 0x06318902 hi=6, 0x06318908 hi=5) vs AF-S 1 VD.
-     *    Reducing wait + AF-C hold brings AF-C cadence right up to AF-S! */
-    if (af_mode == 1u && g_burst_afc_mod > 0u) {
-        uint32_t target_wait;
-        if (eshut) {
-            target_wait = (g_burst_afc_mod >= 2u) ? 0u : 1u;
-        } else {
-            /* Mechanical shutter: 1 VD (Max) or 2 VD (Balanced); hardware 50ms curtain guard stays intact */
-            target_wait = (g_burst_afc_mod >= 2u) ? 1u : 2u;
-        }
-        if (stock_wait > target_wait) {
-            g_burst_shots++;
+    if (g_burst_afc_mod == 1u) {
+        g_afc_lv_seq++;
+        if ((g_afc_lv_seq % 3u) != 0u) {
             g_photo_hits++;
-            return target_wait;
+            return 0u;
         }
     }
-
-    /* 6. Stock Electronic Shutter Burst-H Speedup (works for AF-S, MF, and AF-C when combined!) */
-    if (g_burst_es_mode > 0u && eshut) {
-        uint32_t target_wait = (g_burst_es_mode >= 2u) ? 0u : 1u;
-        if (stock_wait > target_wait) {
-            g_burst_shots++;
-            g_photo_hits++;
-            return target_wait;
-        }
-    }
-
-    return stock_wait;
+    return stock_lv;
 }
 
 /* AF-C inter-frame hold reducer (2-arg verified callee 0x0671F970):
- * Drops the stock 3-VD (50ms) AF-C inter-frame hold @ 0x08AAB9BE to 1 VD (Balanced) or 0 VD (Max / H+)!
- * Never touches the 50ms mechanical shutter curtain stabilization delay (0x06708B1E). */
+ * CRITICAL FIX: 0x0671F970 sets [0x08AA8B16]=1 via 0x0648BB1E(1) before returning, and 0x0671FA2E only
+ * clears [0x08AA8B16]=0 when [0x08AAB9BE] decrements 1->0! Zeroing [0x08AAB9BE] post-call leaked the lock!
+ *  - Zero-hold (Max AF-C / Dial-II H+ / Mech-EFC Max): skip 0x0671F970 completely (never sets lock!)
+ *  - Balanced (afc_mod==1): call 0x0671F970 and clamp [0x08AAB9BE] to 1 (never 0) for clean 1-VD release! */
 static uint32_t burst_afc_hold_hook(uint32_t shot_cnt, uint32_t burst_flags) {
+    uint8_t af_mode = *(const volatile uint8_t *)(uintptr_t)BURST_AF_MODE_VA;
+    uint16_t shutter = *(const volatile uint16_t *)(uintptr_t)BURST_ESHUT_HW_VA;
+    int can_opt = (burst_timing_allowed() && burst_drive_selected() &&
+                   (af_mode == 5u || af_mode == 6u) && shutter <= 2u &&
+                   shot_cnt > 0u && (burst_flags & 0x08u) != 0u);
+    int hplus_now = (shutter == 1u) && is_hplus_dial2_active();
+    if (can_opt && (hplus_now || g_burst_afc_mod >= 2u || g_burst_es_mode >= 4u)) {
+        g_photo_hits++;
+        return 0u; /* Clean zero-hold: never arms 0x08AA8B16 stall flag */
+    }
     uint32_t r = ((uint32_t (*)(uint32_t, uint32_t))(uintptr_t)(BURST_AFC_HOLD_TGT | 1u))(shot_cnt, burst_flags);
-    int hplus_now = is_hplus_dial2_active();
-    if ((hplus_now || g_burst_afc_mod > 0u) && shot_cnt > 0u && (burst_flags & 0x08u) != 0u) {
+    if (can_opt && g_burst_afc_mod == 1u) {
         volatile uint16_t *p_hold = (volatile uint16_t *)(uintptr_t)BURST_AFC_HOLD_CNT_VA;
         uint16_t cur = *p_hold;
-        uint16_t tgt = (hplus_now || g_burst_afc_mod >= 2u) ? 0u : 1u;
-        if (cur > tgt && cur <= 12u) {
-            *p_hold = tgt;
+        if (cur > 1u && cur <= 12u) {
+            *p_hold = 1u; /* Strictly >= 1 so 0x0671FA2E decrements 1->0 and releases 0x08AA8B16 cleanly! */
             g_photo_hits++;
         }
     }
     return r;
+}
+
+/* Safe 2-arg Sensor Bit-Depth hook (0x065208D8 / 0x065A126E / 0x06721622 -> 0x06520828):
+ * Only lowers 14-bit -> 12-bit readout during active Electronic Shutter Burst when burst_es_mode >= 3.
+ * Downstream 0x065207D8 (GET_DMA_PACK) automatically receives r2=12 and packs 12-bit cleanly without stripes!
+ * Real-hardware verified: JPEG is 100% color-accurate at 9.37-10 fps; RW2 header uses 14-bit black/white tags
+ * so JPEG-only is recommended for 12-bit tiers (use mode 2 for 14-bit lossless RAW+JPEG). */
+static uint32_t burst_bitdepth_hook(uint32_t sensor_mode, uint32_t sub_mode) {
+    uint32_t stock_bits = ((uint32_t (*)(uint32_t, uint32_t))(uintptr_t)(BURST_BITDEPTH_TGT | 1u))(sensor_mode, sub_mode);
+    if (g_burst_es_mode >= 3u && stock_bits == 14u &&
+        burst_timing_allowed() && burst_drive_selected() &&
+        *(const volatile uint16_t *)(uintptr_t)BURST_ESHUT_HW_VA == 1u) {
+        g_photo_hits++;
+        return 12u;
+    }
+    return stock_bits;
+}
+
+/* Safe 1-arg Mechanical/EFC Shutter Reset Delay Optimizer (0x06708B20 & 0x06708B3C -> dly_tsk):
+ * Active ONLY when burst_es_mode == 4 (Mech/EFC Max) during Mech (0) or EFC (2) burst drive.
+ * Reduces 35-60ms (stock 50ms) -> 26ms (saves 24ms/frame while retaining curtain/motor settling headroom). */
+static void burst_mech_dly_hook(uint32_t ms) {
+    uint16_t shutter = *(const volatile uint16_t *)(uintptr_t)BURST_ESHUT_HW_VA;
+    if (g_burst_es_mode >= 4u && ms >= 35u && ms <= 60u &&
+        burst_timing_allowed() && burst_drive_selected() &&
+        (shutter == 0u || shutter == 2u)) {
+        ms = 26u;
+        g_photo_hits++;
+    }
+    ((void (*)(uint32_t))(uintptr_t)(BURST_MECH_DLY_TGT | 1u))(ms);
 }
 
 /* ---- 4. Live ND 14-bit Packed Bayer (9 pixels per 16 bytes) stochastic running mean ---- */
@@ -357,6 +425,7 @@ static uint32_t lvcnd_mode_hook(uint32_t a0, uint32_t a1) {
     uint32_t ret = ((uint32_t (*)(uint32_t, uint32_t))(uintptr_t)(LVCND_MODE_TGT | 1u))(a0, a1);
     if (g_lvcnd_mode > 0u && ret == 0x0801u) {
         g_lvcnd_k = 0u; /* Dark frame resets accumulation sequence */
+        g_lvcnd_w_q16 = 32768u;
     }
     return ret;
 }
@@ -398,24 +467,22 @@ static inline void lvcnd_pack9(uint32_t out[4], const uint32_t p[9], uint32_t to
     out[3] = ((p[6] >> 12) & 0x3u) | ((p[7] & 0x3FFFu) << 2) | ((p[8] & 0x3FFFu) << 16) | (top2 & 0xC0000000u);
 }
 
-static void lvcnd_leaf_hook(const uint32_t *src_new, const uint32_t *src_acc, uint32_t *dst, uint32_t lanes) {
-    if (g_lvcnd_mode == 0u || !src_new || !src_acc || !dst || lanes == 0u) {
-        ((void (*)(const uint32_t *, const uint32_t *, uint32_t *, uint32_t))(uintptr_t)(LVCND_LEAF_TGT | 1u))(
-            src_new, src_acc, dst, lanes);
+static void lvcnd_blend(const uint32_t *src_new, const uint32_t *src_acc,
+                        uint32_t *dst, uint32_t lanes, uint32_t w, uint32_t seed) {
+    if (!w) {
+        /* The exposure sequence is complete. All 128 bits, including the
+         * two metadata bits, come directly from the accumulated image. */
+        if (dst != src_acc) {
+            for (uint32_t i = 0; i < lanes * 4u; ++i) dst[i] = src_acc[i];
+        }
         return;
     }
-    if (g_lvcnd_lock) {
-        ((void (*)(const uint32_t *, const uint32_t *, uint32_t *, uint32_t))(uintptr_t)(LVCND_LEAF_TGT | 1u))(
-            src_new, src_acc, dst, lanes);
-        return;
-    }
-    g_lvcnd_lock = 1u;
-    uint32_t w = g_lvcnd_w_q16;
-    uint32_t rng = g_lvcnd_seed ^ (uint32_t)(uintptr_t)dst;
+    uint32_t rng = seed ^ (uint32_t)(uintptr_t)dst;
     for (uint32_t l = 0u; l < lanes; ++l) {
         const uint32_t *dn = &src_new[l * 4u];
         const uint32_t *da = &src_acc[l * 4u];
         uint32_t p[9];
+        #pragma clang loop unroll(full)
         for (uint32_t i = 0u; i < 9u; ++i) {
             int32_t pn = (int32_t)lvcnd_unpack9(dn, i);
             int32_t pa = (int32_t)lvcnd_unpack9(da, i);
@@ -430,8 +497,23 @@ static void lvcnd_leaf_hook(const uint32_t *src_new, const uint32_t *src_acc, ui
         }
         lvcnd_pack9(&dst[l * 4u], p, da[3]);
     }
+}
+
+static void lvcnd_leaf_hook(const uint32_t *src_new, const uint32_t *src_acc, uint32_t *dst, uint32_t lanes) {
+    if (g_lvcnd_mode == 0u || !src_new || !src_acc || !dst || !lanes || lanes > UINT32_MAX / 16u) {
+        ((void (*)(const uint32_t *, const uint32_t *, uint32_t *, uint32_t))(uintptr_t)(LVCND_LEAF_TGT | 1u))(
+            src_new, src_acc, dst, lanes);
+        return;
+    }
+    if (__sync_lock_test_and_set(&g_lvcnd_lock, 1u)) {
+        ((void (*)(const uint32_t *, const uint32_t *, uint32_t *, uint32_t))(uintptr_t)(LVCND_LEAF_TGT | 1u))(
+            src_new, src_acc, dst, lanes);
+        return;
+    }
+    uint32_t w = g_lvcnd_w_q16;
+    lvcnd_blend(src_new, src_acc, dst, lanes, w, g_lvcnd_seed);
     if (g_ph_api) g_ph_api->dcache_clean_inv((uint32_t)(uintptr_t)dst, lanes * 16u);
-    g_lvcnd_lock = 0u;
+    __sync_lock_release(&g_lvcnd_lock);
 }
 
 /* ---- 5. Time-Lapse AE 30s (Stack-Preserving Naked Pre-Hook for 9-arg 0x0670F7D4!) ---- */
@@ -569,6 +651,10 @@ static void beauty_process_yuv_skin(PhotoCduParam *p, uint8_t strength) {
     uint8_t *C = (uint8_t *)(uintptr_t)c_va;
     uint32_t ys = p->y_stride ? p->y_stride : p->w;
     uint32_t cs = p->c_stride ? p->c_stride : p->w;
+    if (ys < p->w || cs < p->w ||
+        ys > ((y_bank1 ? 0x80000000u : 0x40000000u) - y_lo) / p->h ||
+        cs > ((c_bank1 ? 0x80000000u : 0x40000000u) - c_lo) / ((p->h + 1u) >> 1))
+        return;
     int32_t alpha = (strength == 1u) ? 72 : ((strength == 2u) ? 128 : 176);
     uint32_t blocks_done = 0u;
 
@@ -586,7 +672,7 @@ static void beauty_process_yuv_skin(PhotoCduParam *p, uint8_t strength) {
                     uint8_t *row = Y + y * ys;
                     for (uint32_t x = bx + 1u; x < bx + 31u; ++x) {
                         int32_t c0 = row[x];
-                        int32_t avg = (row[x - 1u] + row[x + 1u] + row[x - ys] + row[x + ys]) >> 2;
+                        int32_t avg = (row[x - 1u] + row[x + 1u] + (row - ys)[x] + (row + ys)[x]) >> 2;
                         int32_t diff = avg - c0;
                         if (diff > -18 && diff < 18) {
                             row[x] = (uint8_t)(c0 + ((diff * alpha) >> 8));
@@ -648,6 +734,7 @@ static void pphoto_rollback_all(const S5CoreApi *api) {
     g_burst_eshut_sfx = 0u;
     g_6k_boost_en     = 0u;
     g_burst_shots     = 0u;
+    g_afc_lv_seq      = 0u;
     g_lvcnd_mode      = 0u;
     g_lvcnd_k         = 0u;
     g_tlae_en         = 0u;
@@ -695,7 +782,7 @@ static int pphoto_apply(const S5CoreApi *api, const CcState *st) {
 
     /* 3. Independent Burst Controls (Dial-II H+, E-Shutter Speedup, AF-C Speedup, Bracket Speedup, E-Shutter Sound) */
     g_burst_hplus_d2  = st->burst_hplus_dial2 ? 1u : 0u;
-    g_burst_es_mode   = st->burst_es_mode % 3u;
+    g_burst_es_mode   = (st->burst_es_mode <= 4u) ? st->burst_es_mode : 0u;
     g_burst_afc_mod   = st->burst_afc_mode % 3u;
     g_burst_bracket   = st->burst_bracket_fast ? 1u : 0u;
     g_burst_eshut_sfx = st->burst_eshut_sound ? 1u : 0u;
@@ -704,20 +791,40 @@ static int pphoto_apply(const S5CoreApi *api, const CcState *st) {
     g_burst_shots     = 0u;
 
     int any_burst = (g_burst_hplus_d2 || g_burst_es_mode || g_burst_afc_mod || g_burst_bracket || g_burst_eshut_sfx);
+    int burst_failed = 0;
     if (any_burst) {
-        if ((g_burst_hplus_d2 || g_burst_eshut_sfx) &&
-            mod_read_u32(BURST_COMMIT_BL_VA) == mod_thumb_branch_u32(BURST_COMMIT_BL_VA, BURST_COMMIT_TGT, 1)) {
-            api->hook_patch_bl(MOD_ID_P_PH_BURST, BURST_COMMIT_BL_VA, (uint32_t)(uintptr_t)&burst_commit_eshut_hook);
-            active_mask |= (1u << 11);
-        }
-        if (mod_read_u32(BURST_WAIT_BL_VA) == mod_thumb_branch_u32(BURST_WAIT_BL_VA, BURST_WAIT_TGT, 1)) {
-            api->hook_patch_bl(MOD_ID_P_PH_BURST, BURST_WAIT_BL_VA, (uint32_t)(uintptr_t)&burst_wait_vds_hook);
+        int commit = g_burst_hplus_d2 || g_burst_eshut_sfx;
+        int afc_lv = g_burst_hplus_d2 || (g_burst_afc_mod > 0u);
+        int hold = g_burst_hplus_d2 || g_burst_afc_mod || (g_burst_es_mode >= 4u);
+        int bit12 = (g_burst_es_mode >= 3u);
+        int mech_fast = (g_burst_es_mode >= 4u);
+        /* Preflight all requested sites before installing any part of this group. */
+        if ((commit && mod_read_u32(BURST_COMMIT_BL_VA) != mod_thumb_branch_u32(BURST_COMMIT_BL_VA, BURST_COMMIT_TGT, 1)) ||
+            (mod_read_u32(BURST_WAIT_BL_VA) != mod_thumb_branch_u32(BURST_WAIT_BL_VA, BURST_WAIT_TGT, 1)) ||
+            (afc_lv && mod_read_u32(BURST_AFC_LV_BL_VA) != mod_thumb_branch_u32(BURST_AFC_LV_BL_VA, BURST_AFC_LV_TGT, 1)) ||
+            (hold && mod_read_u32(BURST_AFC_HOLD_BL_VA) != mod_thumb_branch_u32(BURST_AFC_HOLD_BL_VA, BURST_AFC_HOLD_TGT, 1)) ||
+            (bit12 && (mod_read_u32(BURST_BITDEPTH_BL1_VA) != mod_thumb_branch_u32(BURST_BITDEPTH_BL1_VA, BURST_BITDEPTH_TGT, 1) ||
+                       mod_read_u32(BURST_BITDEPTH_BL2_VA) != mod_thumb_branch_u32(BURST_BITDEPTH_BL2_VA, BURST_BITDEPTH_TGT, 1) ||
+                       mod_read_u32(BURST_BITDEPTH_BL3_VA) != mod_thumb_branch_u32(BURST_BITDEPTH_BL3_VA, BURST_BITDEPTH_TGT, 1))) ||
+            (mech_fast && (mod_read_u32(BURST_MECH_DLY_BL_VA) != mod_thumb_branch_u32(BURST_MECH_DLY_BL_VA, BURST_MECH_DLY_TGT, 1) ||
+                           mod_read_u32(BURST_MECH_DLY2_BL_VA) != mod_thumb_branch_u32(BURST_MECH_DLY2_BL_VA, BURST_MECH_DLY_TGT, 1))) ||
+            (commit && !api->hook_patch_bl(MOD_ID_P_PH_BURST, BURST_COMMIT_BL_VA, (uint32_t)(uintptr_t)&burst_commit_eshut_hook)) ||
+            (!api->hook_patch_bl(MOD_ID_P_PH_BURST, BURST_WAIT_BL_VA, (uint32_t)(uintptr_t)&burst_wait_vds_hook)) ||
+            (afc_lv && !api->hook_patch_bl(MOD_ID_P_PH_BURST, BURST_AFC_LV_BL_VA, (uint32_t)(uintptr_t)&burst_afc_lv_hook)) ||
+            (hold && !api->hook_patch_bl(MOD_ID_P_PH_BURST, BURST_AFC_HOLD_BL_VA, (uint32_t)(uintptr_t)&burst_afc_hold_hook)) ||
+            (bit12 && (!api->hook_patch_bl(MOD_ID_P_PH_BURST, BURST_BITDEPTH_BL1_VA, (uint32_t)(uintptr_t)&burst_bitdepth_hook) ||
+                       !api->hook_patch_bl(MOD_ID_P_PH_BURST, BURST_BITDEPTH_BL2_VA, (uint32_t)(uintptr_t)&burst_bitdepth_hook) ||
+                       !api->hook_patch_bl(MOD_ID_P_PH_BURST, BURST_BITDEPTH_BL3_VA, (uint32_t)(uintptr_t)&burst_bitdepth_hook))) ||
+            (mech_fast && (!api->hook_patch_bl(MOD_ID_P_PH_BURST, BURST_MECH_DLY_BL_VA, (uint32_t)(uintptr_t)&burst_mech_dly_hook) ||
+                           !api->hook_patch_bl(MOD_ID_P_PH_BURST, BURST_MECH_DLY2_BL_VA, (uint32_t)(uintptr_t)&burst_mech_dly_hook)))) {
+            api->hook_rollback_module(MOD_ID_P_PH_BURST);
+            burst_failed = 1;
+        } else {
             active_mask |= (1u << 2);
-        }
-        if ((g_burst_hplus_d2 || g_burst_afc_mod > 0u) &&
-            mod_read_u32(BURST_AFC_HOLD_BL_VA) == mod_thumb_branch_u32(BURST_AFC_HOLD_BL_VA, BURST_AFC_HOLD_TGT, 1)) {
-            api->hook_patch_bl(MOD_ID_P_PH_BURST, BURST_AFC_HOLD_BL_VA, (uint32_t)(uintptr_t)&burst_afc_hold_hook);
-            active_mask |= (1u << 8);
+            if (commit) active_mask |= (1u << 11);
+            if (hold) active_mask |= (1u << 8);
+            if (bit12) active_mask |= (1u << 12);
+            if (mech_fast) active_mask |= (1u << 13);
         }
     }
 
@@ -750,6 +857,7 @@ static int pphoto_apply(const S5CoreApi *api, const CcState *st) {
     if (st->livend_mode > 0u && st->livend_mode <= 4u) {
         g_lvcnd_mode = st->livend_mode;
         g_lvcnd_k = 0u;
+        g_lvcnd_w_q16 = 32768u;
         if (mod_read_u32(LVCND_LEAF_BL_VA) == mod_thumb_branch_u32(LVCND_LEAF_BL_VA, LVCND_LEAF_TGT, 1))
             api->hook_patch_bl(MOD_ID_P_PH_LVCND, LVCND_LEAF_BL_VA, (uint32_t)(uintptr_t)&lvcnd_leaf_hook);
         if (mod_read_u32(LVCND_DISP_BL_VA) == mod_thumb_branch_u32(LVCND_DISP_BL_VA, LVCND_DISP_TGT, 1))
@@ -814,7 +922,8 @@ static int pphoto_apply(const S5CoreApi *api, const CcState *st) {
         active_mask |= (1u << 7);
     }
 
-    api->report_status(S5_PID_PHOTO, active_mask ? S5_PSTAT_ACTIVE : S5_PSTAT_IDLE_OFF, 0u,
+    api->report_status(S5_PID_PHOTO, burst_failed ? S5_PSTAT_CONFLICT_PAUSE :
+                       (active_mask ? S5_PSTAT_ACTIVE : S5_PSTAT_IDLE_OFF), 0u,
                        g_photo_hits, active_mask, g_burst_shots, g_sfx_fired_cnt);
     return 1;
 }

@@ -5,7 +5,7 @@
 #define MF_KEY_MSG_FN      0x06642D22u
 #define MF_KEY_LATCHED     0x08CA967Cu
 #define MF_LENS_MOUNTED    0x090C66D4u
-#define MF_FOCUS_MODE_VA   0x08CC1818u /* 0=AFS, 1=AFC, 2=MF (0x08AA0CBF was LCD flip latch!) */
+#define MF_FOCUS_MODE_VA   0x090C946Fu /* 0x090C9408+0x67: 3=MF, 5/6=AFC (0x066FAF5E verified) */
 #define MF_HALF_SHUTTER    0x090C6094u
 #define MF_DISP_MODE       0x08AA0CA7u
 #define MF_JOY_CENTER      0x00000010u
@@ -33,7 +33,7 @@ static void mf_tick(void *ctx, uint32_t now) {
     if (s_state == 1u && (uint32_t)(now - s_t0) >= 60u) { send_joy(0); s_state = 0u; }
     if (*(const volatile uint8_t *)(uintptr_t)MF_DISP_MODE == 2u) return;
     if (*(const volatile uint8_t *)(uintptr_t)MF_LENS_MOUNTED != 0u) return;
-    if (*(const volatile uint8_t *)(uintptr_t)MF_FOCUS_MODE_VA != 2u) return;
+    if (*(const volatile uint8_t *)(uintptr_t)MF_FOCUS_MODE_VA != 3u) return;
     uint8_t s1 = (*(const volatile uint32_t *)(uintptr_t)MF_HALF_SHUTTER != 0u) ? 1u : 0u;
     if (s1 && !s_prev && s_state == 0u) { send_joy(1); s_state = 1u; s_t0 = now; }
     s_prev = s1;

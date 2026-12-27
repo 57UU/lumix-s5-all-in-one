@@ -168,7 +168,8 @@ static S5P3Chook        g_p3_chooks[S5P3_CHOOK_MAX];
 static uint32_t         g_p3_tramp_mask[4]; /* 128-bit free/used bitmap for 0x07204000 pool */
 
 static S5P3UiPage       g_p3_pages[S5P3_UI_MAX_PAGES];
-static S5P3UiItem       g_p3_items[S5P3_UI_MAX_ITEMS];
+static S5P3UiItem      *g_p3_items = 0; /* Lazily allocated via mod_heap (128 items on DRAM, 64 on BSS fallback) */
+static uint32_t         g_p3_ui_item_cap = 0u;
 static S5P3UiHost       g_p3_ui_host;
 static uint32_t         g_p3_ui_page_cnt = 0u;
 static uint32_t         g_p3_ui_item_cnt = 0u;
@@ -580,21 +581,21 @@ static int p3_hook_bl(uint32_t callsite, void *repl, S5P3Handle *out_id, void **
     if (mod_addr_is_redline(callsite, 4u)) return S5P3_HOOK_ERR_PROT;
     uint32_t lo = callsite & 0x7FFFFFFEu;
     if (!mod_thumb_branch_in_range(lo, (uint32_t)(uintptr_t)repl)) return S5P3_HOOK_ERR_RANGE;
-    mod_hook_lock();
-    if (mod_hook_find_slot(lo, 4u) != -1) { mod_hook_unlock(); return S5P3_HOOK_ERR_CONF; }
+    uint32_t irq_flags = mod_hook_lock();
+    if (mod_hook_find_slot(lo, 4u) != -1) { mod_hook_unlock(irq_flags); return S5P3_HOOK_ERR_CONF; }
     int conflict = 0;
     int prev = p3_hook_find_tail(lo, 1u, &conflict);
-    if (conflict) { mod_hook_unlock(); return S5P3_HOOK_ERR_INVAL; }
-    if (prev >= 0 && !g_p3_chooks[prev].next_slot) { mod_hook_unlock(); return S5P3_HOOK_ERR_FULL; }
+    if (conflict) { mod_hook_unlock(irq_flags); return S5P3_HOOK_ERR_INVAL; }
+    if (prev >= 0 && !g_p3_chooks[prev].next_slot) { mod_hook_unlock(irq_flags); return S5P3_HOOK_ERR_FULL; }
     uint32_t orig_w = mod_read_u32(lo);
     uint32_t target = (prev >= 0) ? p3_decode_bl_target(lo, g_p3_chooks[prev].orig_word)
                                   : p3_decode_bl_target(lo, orig_w);
-    if (!target) { mod_hook_unlock(); return S5P3_HOOK_ERR_NOT_BL; }
+    if (!target) { mod_hook_unlock(irq_flags); return S5P3_HOOK_ERR_NOT_BL; }
     int id = -1;
     for (uint32_t i = 0u; i < S5P3_CHOOK_MAX; ++i) {
         if (!g_p3_chooks[i].used) { id = (int)i; break; }
     }
-    if (id < 0) { mod_hook_unlock(); return S5P3_HOOK_ERR_FULL; }
+    if (id < 0) { mod_hook_unlock(irq_flags); return S5P3_HOOK_ERR_FULL; }
     if (next_slot) *next_slot = (void *)(uintptr_t)target;
     g_p3_chooks[id].site_va = lo;
     g_p3_chooks[id].orig_word = (prev >= 0) ? g_p3_chooks[prev].orig_word : orig_w;
@@ -612,7 +613,7 @@ static int p3_hook_bl(uint32_t callsite, void *repl, S5P3Handle *out_id, void **
         uint32_t bl = mod_thumb_branch_u32(lo, (uint32_t)(uintptr_t)repl, 1);
         p3_write_insn4_atomic(lo, bl);
     }
-    mod_hook_unlock();
+    mod_hook_unlock(irq_flags);
     if (out_id) *out_id = (S5P3Handle)id;
     return S5P3_HOOK_OK;
 }
@@ -622,21 +623,21 @@ static int p3_hook_inline(uint32_t func_addr, void *repl, S5P3Handle *out_id, vo
     uint32_t lo = func_addr & 0x7FFFFFFEu;
     if (mod_addr_is_redline(lo, 4u)) return S5P3_HOOK_ERR_PROT;
     if (!mod_thumb_branch_in_range(lo, (uint32_t)(uintptr_t)repl)) return S5P3_HOOK_ERR_RANGE;
-    mod_hook_lock();
-    if (mod_hook_find_slot(lo, 4u) != -1) { mod_hook_unlock(); return S5P3_HOOK_ERR_CONF; }
+    uint32_t irq_flags = mod_hook_lock();
+    if (mod_hook_find_slot(lo, 4u) != -1) { mod_hook_unlock(irq_flags); return S5P3_HOOK_ERR_CONF; }
     int conflict = 0;
     int prev = p3_hook_find_tail(lo, 2u, &conflict);
-    if (conflict) { mod_hook_unlock(); return S5P3_HOOK_ERR_INVAL; }
-    if (prev >= 0 && !g_p3_chooks[prev].next_slot) { mod_hook_unlock(); return S5P3_HOOK_ERR_FULL; }
+    if (conflict) { mod_hook_unlock(irq_flags); return S5P3_HOOK_ERR_INVAL; }
+    if (prev >= 0 && !g_p3_chooks[prev].next_slot) { mod_hook_unlock(irq_flags); return S5P3_HOOK_ERR_FULL; }
     uint32_t orig_w = (prev >= 0) ? g_p3_chooks[prev].orig_word : mod_read_u32(lo);
-    if (prev < 0 && p3_is_pcrel_head(orig_w)) { mod_hook_unlock(); return S5P3_HOOK_ERR_NOT_BL; }
+    if (prev < 0 && p3_is_pcrel_head(orig_w)) { mod_hook_unlock(irq_flags); return S5P3_HOOK_ERR_NOT_BL; }
     int id = -1;
     for (uint32_t i = 0u; i < S5P3_CHOOK_MAX; ++i) {
         if (!g_p3_chooks[i].used) { id = (int)i; break; }
     }
-    if (id < 0) { mod_hook_unlock(); return S5P3_HOOK_ERR_FULL; }
+    if (id < 0) { mod_hook_unlock(irq_flags); return S5P3_HOOK_ERR_FULL; }
     int tidx_i = p3_tramp_alloc();
-    if (tidx_i < 0) { mod_hook_unlock(); return S5P3_HOOK_ERR_FULL; }
+    if (tidx_i < 0) { mod_hook_unlock(irq_flags); return S5P3_HOOK_ERR_FULL; }
     uint8_t tidx = (uint8_t)tidx_i;
     uint32_t tva = S5_P3_TRAMP_BASE + (uint32_t)tidx * 32u;
     volatile uint32_t *tp = (volatile uint32_t *)(uintptr_t)tva;
@@ -662,15 +663,15 @@ static int p3_hook_inline(uint32_t func_addr, void *repl, S5P3Handle *out_id, vo
         uint32_t bw = mod_thumb_branch_u32(lo, (uint32_t)(uintptr_t)repl, 0);
         p3_write_insn4_atomic(lo, bw);
     }
-    mod_hook_unlock();
+    mod_hook_unlock(irq_flags);
     if (out_id) *out_id = (S5P3Handle)id;
     return S5P3_HOOK_OK;
 }
 
 static int p3_hook_remove(S5P3Handle id) {
-    mod_hook_lock();
+    uint32_t irq_flags = mod_hook_lock();
     if (id < 0 || id >= (int32_t)S5P3_CHOOK_MAX || !g_p3_chooks[id].used) {
-        mod_hook_unlock();
+        mod_hook_unlock(irq_flags);
         return S5P3_HOOK_ERR_INVAL;
     }
     uint32_t lo = g_p3_chooks[id].site_va;
@@ -706,7 +707,7 @@ static int p3_hook_remove(S5P3Handle id) {
     }
     /* Free trampoline slot ONLY AFTER site unlinking & icache sync (eliminates UAF window!) */
     if (kind == 2u) p3_tramp_free(tidx);
-    mod_hook_unlock();
+    mod_hook_unlock(irq_flags);
     return S5P3_HOOK_OK;
 }
 static uint32_t p3_hook_active_cnt(void) {
@@ -747,7 +748,7 @@ static int p3_fs_write_all(const char *path, const void *data, uint32_t len) {
     return pmgr_api_fs_write_file(path, (const uint8_t *)data, len) ? 0 : -1;
 }
 static int p3_fs_open(const char *path, uint32_t flags, uint32_t *out_fd) {
-    if (!path || !out_fd) return -1;
+    if (!path || !out_fd || (flags == 1u && mod_write_path_forbidden(path))) return -1;
     uint32_t drv = 0u, fd = 0u; const char *rel = 0; uint16_t fl = 0u;
     if (((pmgr_fs_parse_fn)(uintptr_t)PMGR_FN_FS_PARSE)(path, &drv, &rel, &fl) != 0u) return -1;
     uint32_t mode = (flags == 1u) ? PMGR_FS_MODE_TRUNC : PMGR_FS_MODE_READ;
@@ -1121,10 +1122,26 @@ static S5P3Handle p3_ui_add_page(const char *title, uint32_t fourcc, uint8_t is_
 static S5P3Handle p3_ui_add_l1(const char *t, uint32_t f) { return p3_ui_add_page(t, f, 1u, -1); }
 static S5P3Handle p3_ui_add_l2(S5P3Handle l1, const char *t) { return p3_ui_add_page(t, 0u, 0u, (int16_t)l1); }
 static S5P3Handle p3_ui_create_page(const char *t, uint32_t f) { return p3_ui_add_page(t, f, 0u, -1); }
+static void p3_ui_ensure_items(void) {
+    if (g_p3_items) return;
+    static const uint32_t k_caps[2] = { S5P3_UI_MAX_ITEMS, 64u };
+    for (uint32_t ci = 0u; ci < 2u; ++ci) {
+        uint32_t cap = k_caps[ci];
+        uint32_t bytes = (uint32_t)(sizeof(S5P3UiItem) * cap);
+        uint8_t *p = (uint8_t *)mod_heap_alloc_for_owner(bytes, 64u, -1);
+        if (p) {
+            for (uint32_t i = 0u; i < bytes; ++i) p[i] = 0u;
+            g_p3_items = (S5P3UiItem *)p;
+            g_p3_ui_item_cap = cap;
+            return;
+        }
+    }
+}
 static S5P3Handle p3_ui_reg_item(S5P3Handle page, const S5P3UiItemSpec *spec) {
-    if (!spec || page < 0 || page >= (int32_t)S5P3_UI_MAX_PAGES || !g_p3_pages[page].used)
+    p3_ui_ensure_items();
+    if (!g_p3_items || !spec || page < 0 || page >= (int32_t)S5P3_UI_MAX_PAGES || !g_p3_pages[page].used)
         return S5P3_INVALID_HANDLE;
-    for (uint32_t i = 0u; i < S5P3_UI_MAX_ITEMS; ++i) {
+    for (uint32_t i = 0u; i < g_p3_ui_item_cap; ++i) {
         if (!g_p3_items[i].used) {
             g_p3_items[i].used = 1u;
             g_p3_items[i].page = (int16_t)page;
@@ -1139,7 +1156,7 @@ static S5P3Handle p3_ui_reg_item(S5P3Handle page, const S5P3UiItemSpec *spec) {
     return S5P3_INVALID_HANDLE;
 }
 static int p3_ui_unreg_item(S5P3Handle h) {
-    if (h < 0 || h >= (int32_t)S5P3_UI_MAX_ITEMS || !g_p3_items[h].used) return -1;
+    if (!g_p3_items || h < 0 || (uint32_t)h >= g_p3_ui_item_cap || !g_p3_items[h].used) return -1;
     g_p3_items[h].used = 0u;
     if (g_p3_ui_item_cnt) g_p3_ui_item_cnt--;
     return 0;
@@ -1338,7 +1355,7 @@ static int s5p3_unload_slot(int32_t slot, s5p3_deinit_reason_t reason) {
     for (uint32_t i = 0u; i < S5P3_JOBS_MAX; ++i) if (g_p3_jobs[i].used && g_p3_jobs[i].owner == slot) g_p3_jobs[i].used = 0u;
     for (uint32_t i = 0u; i < S5P3_KEY_HOOKS_MAX; ++i) if (g_p3_khooks[i].used && g_p3_khooks[i].owner == slot) g_p3_khooks[i].used = 0u;
     for (uint32_t i = 0u; i < S5P3_KEY_ACTS_MAX; ++i) if (g_p3_kacts[i].used && g_p3_kacts[i].owner == slot) g_p3_kacts[i].used = 0u;
-    for (uint32_t i = 0u; i < S5P3_UI_MAX_ITEMS; ++i) if (g_p3_items[i].used && g_p3_items[i].owner == slot) { g_p3_items[i].used = 0u; if (g_p3_ui_item_cnt) g_p3_ui_item_cnt--; }
+    if (g_p3_items) for (uint32_t i = 0u; i < g_p3_ui_item_cap; ++i) if (g_p3_items[i].used && g_p3_items[i].owner == slot) { g_p3_items[i].used = 0u; if (g_p3_ui_item_cnt) g_p3_ui_item_cnt--; }
     for (uint32_t i = 0u; i < S5P3_UI_MAX_PAGES; ++i) if (g_p3_pages[i].used && g_p3_pages[i].owner == slot) { g_p3_pages[i].used = 0u; if (g_p3_ui_page_cnt) g_p3_ui_page_cnt--; }
     for (uint32_t i = 0u; i < S5P3_SVC_MAX; ++i) if (g_p3_svcs[i].used && g_p3_svcs[i].owner == slot) g_p3_svcs[i].used = 0u;
     (void)mod_heap_free_owner(slot);

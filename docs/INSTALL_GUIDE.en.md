@@ -93,4 +93,4 @@ If the desktop app cannot access your SD card, drag and drop files directly into
 
 ## Disclaimer
 
-This is an independent open-source community project unaffiliated with Panasonic. `v1.2.0-beta` is a public beta prerelease that has **not** undergone exhaustive real-camera testing — **known bugs remain and certain scenarios may cause freezes, stutter, or unexpected reboots** (recoverable via battery pull or flashing back official V2.90; ensure battery ≥ 50% and never power off or remove the SD card during flashing). Please use with caution and do not rely on it for critical shoots. **Experienced developers are warmly welcome to fork, debug, and submit PRs.**
+This is an independent open-source community project unaffiliated with Panasonic. Official release `v1.2.1` passes the full offline safety and ARMv7-A emulation test suite, while third-party firmware remains used at your own risk (recoverable via battery pull, in-camera Factory Reset All, or flashing back official `S5___V29.bin`; ensure battery ≥ 50% and never power off or remove the SD card during flashing). Community testing and PRs are welcome.

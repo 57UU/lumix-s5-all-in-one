@@ -157,6 +157,8 @@ def main() -> None:
     checks.append(check_u32(prog, PROG_BASE, 0x06FAF8E8 + 0x0C, 60, "v110_tbl18_stock_60fps"))
     # Round-2 deep RE verified V2.90 hook & data sites (AF-S/AF-C, Burst speedup, 6K Photo 260M, 4K-A/True24p JT, OpenVG RGB565, AF Takeover, E-Shutter SFX)
     checks.append(check_bytes(prog, PROG_BASE, 0x067360E8, bytes.fromhex("e9f742fc"), "v110_afc_hold_bl"))
+    checks.append(check_bytes(prog, PROG_BASE, 0x06736152, bytes.fromhex("71f5fdff"), "v121_afc_lv_burst_gate_bl"))
+    checks.append(check_bytes(prog, PROG_BASE, 0x06708B3C, bytes.fromhex("b9f754fc"), "v121_mech_efc_dly2_bl"))
     checks.append(check_bytes(prog, PROG_BASE, 0x067360B6, bytes.fromhex("72f507f8"), "v110_burst_commit_eshut_bl"))
     checks.append(check_bytes(prog, PROG_BASE, 0x0647845E, bytes.fromhex("70b5"), "v110_eshut_sfx_mailbox_prologue"))
     checks.append(check_bytes(prog, PROG_BASE, 0x06702C6A, bytes.fromhex("f8f778f9"), "v110_af_subj_takeover_bl"))
@@ -327,11 +329,19 @@ def main() -> None:
     p_af_src = (REPO_ROOT / "plugins" / "p_af.c").read_text(encoding="utf-8")
     p_af_code = strip_c_comments(p_af_src)
     checks.append({
-        "name": "v120_p_af_filters_cmd_0x1d_and_fixes_mf_va",
+        "name": "v121_p_af_ceva_load_subject_ae_and_real_af_mode_va",
         "va": "p_af.c",
-        "expected": "r0 != 0x1Du && 0x08CC1818 && no 0x08CC84E2/0x08AA0CBF/0x090C6134",
-        "actual": f"filter={'r0 != 0x1Du' in p_af_code}, mf_ok={'0x08CC1818' in p_af_code}, bad={any(x in p_af_code for x in ('0x08CC84E2','0x08AA0CBF','0x090C6134'))}",
-        "passed": ("r0 != 0x1Du" in p_af_code) and ("0x08CC1818" in p_af_code) and not any(x in p_af_code for x in ("0x08CC84E2", "0x08AA0CBF", "0x090C6134")),
+        "expected": "r0 != 0x1Du && 0x090C946F && 0x0679782C && 0x090C7970 && no 0x08CC1818/0x08CC84E2/0x08AA0CBF/0x090C6134",
+        "actual": f"filter={'r0 != 0x1Du' in p_af_code}, mf_ok={'0x090C946F' in p_af_code}, ceva_load={'0x0679782C' in p_af_code}, subj_ae={'0x090C7970' in p_af_code}, bad={any(x in p_af_code for x in ('0x08CC1818','0x08CC84E2','0x08AA0CBF','0x090C6134'))}",
+        "passed": ("r0 != 0x1Du" in p_af_code) and ("0x090C946F" in p_af_code) and ("0x0679782C" in p_af_code) and ("0x090C7970" in p_af_code) and not any(x in p_af_code for x in ("0x08CC1818", "0x08CC84E2", "0x08AA0CBF", "0x090C6134")),
+    })
+    p_photo_code = strip_c_comments((REPO_ROOT / "plugins" / "p_photo.c").read_text(encoding="utf-8"))
+    checks.append({
+        "name": "v121_p_photo_real_af_mode_12bit_and_mech_dly_sites",
+        "va": "p_photo.c",
+        "expected": "0x090C946F && 0x065208D8 && 0x06708B20 && no 0x08CC1818",
+        "actual": f"af_ok={'0x090C946F' in p_photo_code}, b12={'0x065208D8' in p_photo_code}, mdly={'0x06708B20' in p_photo_code}, bad={'0x08CC1818' in p_photo_code}",
+        "passed": ("0x090C946F" in p_photo_code) and ("0x065208D8" in p_photo_code) and ("0x06708B20" in p_photo_code) and ("0x08CC1818" not in p_photo_code),
     })
     p_sys_code = strip_c_comments((REPO_ROOT / "plugins" / "p_sys.c").read_text(encoding="utf-8"))
     checks.append({
@@ -351,13 +361,12 @@ def main() -> None:
     })
     llab_code = strip_c_comments((REPO_ROOT / "s5p3_pkgs" / "lumixlab.c").read_text(encoding="utf-8"))
     checks.append({
-        "name": "v120_lumixlab_pb3_load_guard",
+        "name": "v121_lumixlab_full_usbc_ptp_no_eeprom_write",
         "va": "lumixlab.c",
-        "expected": "LL_PB3_LOAD_MAGIC checked before 0x87A00FFC",
-        "actual": "ok" if "LL_PB3_LOAD_MAGIC" in llab_code and "LL_NET_BOOT_MARKER" in llab_code else "missing",
-        "passed": "LL_PB3_LOAD_MAGIC" in llab_code and "LL_NET_BOOT_MARKER" in llab_code,
+        "expected": "PID 0x2387 && DC-S9 shadow && 0x07F75902",
+        "actual": f"pid={'0x2387' in llab_code}, s9={'DC-S9' in llab_code}, pb5={'0x07F75902' in llab_code}",
+        "passed": ("0x2387" in llab_code) and ("DC-S9" in llab_code) and ("0x07F75902" in llab_code),
     })
-
     # Disassembly probes for VG_SCISSORING, WFM, and UI table usage
     disasms = {
         "vgSeti_0x065D93D6": disasm(prog, PROG_BASE, 0x065D93D6, 64),
